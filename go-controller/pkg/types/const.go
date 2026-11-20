@@ -379,9 +379,17 @@ const (
 	// MinNodeID is 2 because ID 1 maps to the cluster router's join-switch IP.
 	MinNodeID = 2
 
-	// MaxNodeIDs is the highest node ID that can be allocated. Limited to the
-	// maximum number of nodes supported by k8s.
-	MaxNodeIDs = 5000
+	// MaxNodeIDs is the highest node ID that can be allocated, so nodes get IDs
+	// MinNodeID..MaxNodeIDs. The node ID is used as:
+	//   - the transit switch port tunnel key, and 10+ID as the primary L2 UDN transit
+	//     router port key, so MaxNodeIDs+10 must not exceed MaxLogicalPortTunnelKey;
+	//   - an offset into the default and UDN join subnets and the transit subnet;
+	//   - for primary L2 UDNs, the index of a /31 (/127) pair at offset 2*ID in the
+	//     transit subnet, so that subnet needs 2*MaxNodeIDs+2 addresses.
+	// With the default /16 join and transit subnets, 8000 fits all of these.
+	// networkconnect still caps its own tunnel keys at 5000 nodes, so keep it off on
+	// clusters with node IDs above 5000.
+	MaxNodeIDs = 8000
 
 	// InformerSyncTimeout is used when waiting for the initial informer cache sync
 	// (i.e. all existing objects should be listed by the informer).
