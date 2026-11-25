@@ -2,7 +2,7 @@
 
 -----------------------
 
-![Version: 2.5.0-pr](https://img.shields.io/badge/Version-2.5.0--pr-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 2026-10.latest](https://img.shields.io/badge/AppVersion-2026--10.latest-informational?style=flat-square)
+![Version: 2.4.99](https://img.shields.io/badge/Version-2.4.99-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 2026-10.latest](https://img.shields.io/badge/AppVersion-2026--10.latest-informational?style=flat-square)
 
 **Homepage:** <https://github.com/dsx-ai-factory/ovn-kubernetes>
 
