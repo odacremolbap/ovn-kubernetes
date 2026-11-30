@@ -448,6 +448,38 @@ var _ = Describe("Config Operations", func() {
 		gomega.Expect(OVNKubernetesFeature.EnablePodHostPort).To(gomega.BeTrue())
 	})
 
+	It("keeps host-network pods in the pod informer by default", func() {
+		err := runInit(app, 1, cfgFile)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Kubernetes.PodInformerSkipHostNetwork).To(gomega.BeFalse())
+	})
+
+	It("skips host-network pods in the pod informer from the command line", func() {
+		err := runInit(app, 1, cfgFile, "--pod-informer-skip-host-network")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Kubernetes.PodInformerSkipHostNetwork).To(gomega.BeTrue())
+	})
+
+	It("skips host-network pods in the pod informer from the config file", func() {
+		_, err := cfgFile.WriteString("[kubernetes]\npod-informer-skip-host-network = true\n")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		err = runInit(app, 1, cfgFile, "--config-file="+cfgFile.Name())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Kubernetes.PodInformerSkipHostNetwork).To(gomega.BeTrue())
+	})
+
+	It("rejects skipping host-network pods together with the node proxy healthz server", func() {
+		err := runInit(app, 1, cfgFile, "--pod-informer-skip-host-network", "--healthz-bind-address=0.0.0.0:10256")
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(
+			"pod-informer-skip-host-network cannot be used with healthz-bind-address")))
+	})
+
+	It("allows the node proxy healthz server while host-network pods stay in the pod informer", func() {
+		err := runInit(app, 1, cfgFile, "--healthz-bind-address=0.0.0.0:10256")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Kubernetes.HealthzBindAddress).To(gomega.Equal("0.0.0.0:10256"))
+	})
+
 	It("rejects a CNI log file outside the allowed directory", func() {
 		err := runInit(app, 1, cfgFile, "-cnilogfile=/tmp/cni.log")
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("must be inside " + CNILogDir)))

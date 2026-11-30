@@ -1185,6 +1185,73 @@ var _ = Describe("Watch Factory Operations", func() {
 		})
 	})
 
+	Context("pod informer field selector", func() {
+		var (
+			selectorsMu       sync.Mutex
+			podListSelectors  []string
+			podWatchSelectors []string
+		)
+
+		// The fake clientset ignores field selectors, so record the ones the
+		// pod reflector sends and let the reactors from objSetup answer.
+		BeforeEach(func() {
+			selectorsMu.Lock()
+			podListSelectors, podWatchSelectors = nil, nil
+			selectorsMu.Unlock()
+			fakeClient.PrependReactor("list", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				selectorsMu.Lock()
+				defer selectorsMu.Unlock()
+				podListSelectors = append(podListSelectors, action.(core.ListAction).GetListRestrictions().Fields.String())
+				return false, nil, nil
+			})
+			fakeClient.PrependWatchReactor("pods", func(action core.Action) (bool, watch.Interface, error) {
+				selectorsMu.Lock()
+				defer selectorsMu.Unlock()
+				podWatchSelectors = append(podWatchSelectors, action.(core.WatchAction).GetWatchRestrictions().Fields.String())
+				return false, nil, nil
+			})
+		})
+
+		recorded := func(selectors *[]string) func() []string {
+			return func() []string {
+				selectorsMu.Lock()
+				defer selectorsMu.Unlock()
+				return append([]string(nil), *selectors...)
+			}
+		}
+
+		DescribeTable("lists and watches pods with the expected field selector",
+			func(process string, skipHostNetwork bool, wantSelector string) {
+				config.Kubernetes.PodInformerSkipHostNetwork = skipHostNetwork
+				switch process {
+				case "ovnkube-controller":
+					wf, err = NewOVNKubeControllerWatchFactory(ovnClientset, nodeName)
+				case "cluster-manager":
+					wf, err = NewClusterManagerWatchFactory(ovnCMClientset)
+				case "node":
+					wf, err = NewNodeWatchFactory(ovnNodeClientset, nodeName)
+				default:
+					Fail("unknown process " + process)
+				}
+				Expect(err).NotTo(HaveOccurred())
+				Expect(wf.Start()).To(Succeed())
+				// Informer() returns a new typed wrapper on each call, so compare
+				// the store underneath rather than the wrappers.
+				Expect(wf.PodCoreInformer().Informer().GetIndexer()).To(BeIdenticalTo(wf.PodInformer().GetIndexer()),
+					"the handlers, listers and indexers must share the one pod informer")
+
+				Eventually(recorded(&podListSelectors)).ShouldNot(BeEmpty(), "the pod informer must list pods")
+				Expect(recorded(&podListSelectors)()).To(HaveEach(wantSelector))
+				Eventually(recorded(&podWatchSelectors)).ShouldNot(BeEmpty(), "the pod informer must watch pods")
+				Expect(recorded(&podWatchSelectors)()).To(HaveEach(wantSelector))
+			},
+			Entry("ovnkube-controller watches every pod by default", "ovnkube-controller", false, ""),
+			Entry("ovnkube-controller skips host-network pods with the option", "ovnkube-controller", true, "spec.hostNetwork=false"),
+			Entry("cluster-manager watches every pod with the option", "cluster-manager", true, ""),
+			Entry("a node-only ovnkube-node watches every pod with the option", "node", true, ""),
+		)
+	})
+
 	// Counters are incremented only after the wrapped callback has returned or
 	// failed, so that a count of N means N callbacks have finished, not just
 	// started. A failed callback is counted so that waiters exit promptly with

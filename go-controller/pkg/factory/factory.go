@@ -473,6 +473,37 @@ func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClient
 			getEndpointSliceSelector())
 	})
 
+	// In single-node-zone mode every node runs this factory, for
+	// ovnkube-controller and ovnkube-node in one process, and ovnkube-node is
+	// itself host-network, so without a filter each ovnkube-node readiness
+	// flap is sent to every node. A node-only ovnkube-node uses
+	// NewNodeWatchFactory, which this option leaves unfiltered. With
+	// PodInformerSkipHostNetwork the pod informer never lists or watches
+	// host-network pods. It must be registered before the first Pods() call
+	// below; it is then the factory's only pod informer, shared by handlers,
+	// listers, indexers and PodCoreInformer(), on the controller and, in one
+	// process, on the node side.
+	// Most consumers skip host-network pods anyway. These lose them:
+	// - NetworkPolicy peers with a podSelector, which otherwise add the node
+	//   IPs of selected host-network pods to the peer address set.
+	// - AdminPolicyBasedExternalRoute dynamic hops with host-network gateway
+	//   pods, on the controller and on the node side.
+	// - The k8s.ovn.org/nodeName label, no longer set on host-network pods.
+	// - Dynamic UDN allocation, which counts host-network pods that carry a
+	//   network-selection annotation.
+	// Cluster-manager keeps an unfiltered pod informer: its EndpointSlice
+	// mirror controller looks up the host-network pods behind endpoints.
+	if config.Kubernetes.PodInformerSkipHostNetwork {
+		wf.iFactory.InformerFor(&corev1.Pod{}, func(c kubernetes.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
+			return v1coreinformers.NewFilteredPodInformer(
+				c,
+				corev1.NamespaceAll,
+				resyncPeriod,
+				cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+				noHostNetworkPodSelector())
+		})
+	}
+
 	var err error
 	// Create our informer-wrapper informer (and underlying shared informer) for types we need
 	wf.informers[PodType], err = newQueuedInformer(PodType, wf.iFactory.Core().V1().Pods().Informer(), wf.stopChan,
@@ -2291,6 +2322,17 @@ func noAlternateProxySelector() func(options *metav1.ListOptions) {
 
 	return func(options *metav1.ListOptions) {
 		options.LabelSelector = labelSelector.String()
+	}
+}
+
+// noHostNetworkPodSelector is a FieldSelector for the pod watch that excludes
+// host-network pods. spec.hostNetwork is immutable, so a pod never enters or
+// leaves the selection through an update: the informer gets no add, update or
+// delete event for a host-network pod.
+func noHostNetworkPodSelector() func(options *metav1.ListOptions) {
+	selector := fields.OneTermEqualSelector("spec.hostNetwork", "false").String()
+	return func(options *metav1.ListOptions) {
+		options.FieldSelector = selector
 	}
 }
 
