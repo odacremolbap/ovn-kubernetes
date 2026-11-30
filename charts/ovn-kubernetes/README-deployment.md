@@ -632,6 +632,15 @@ false
 			<td>Enable TLS for OTLP transport</td>
 		</tr>
 		<tr>
+			<td>global.transitSwitchRemoteFlood</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Keep the transit switch ports of remote nodes in OVN's flood groups. False sets options:receive_multicast=false on them, so ovn-controller stops building the per-node flood flows that exceed OpenFlow's 64 KB limit past about 680 nodes, and broadcast and multicast between nodes over the transit switch stop. False needs enableMulticast false and OVN 26.03.3 or later, or any 26.09. Set it when the cluster is created: a change rewrites every remote port in every zone and starts a recompute on every node.</td>
+		</tr>
+		<tr>
 			<td>global.udnAllowedDefaultServices</td>
 			<td>string</td>
 			<td><pre lang="json">

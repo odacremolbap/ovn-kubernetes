@@ -400,6 +400,26 @@ var _ = Describe("Config Operations", func() {
 		gomega.Expect(logs.String()).NotTo(gomega.ContainSubstring(token))
 	})
 
+	It("keeps remote transit switch ports in the flood groups by default", func() {
+		err := runInit(app, 1, cfgFile)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(OVNKubernetesFeature.TransitRemoteFlood).To(gomega.BeTrue())
+	})
+
+	It("turns off remote transit switch port flooding from the config file", func() {
+		_, err := cfgFile.WriteString("[ovnkubernetesfeature]\ntransit-remote-flood=false\n")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		err = runInit(app, 1, cfgFile, "--config-file="+cfgFile.Name())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(OVNKubernetesFeature.TransitRemoteFlood).To(gomega.BeFalse())
+	})
+
+	It("turns off remote transit switch port flooding from the command line", func() {
+		err := runInit(app, 1, cfgFile, "--transit-remote-flood=false")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(OVNKubernetesFeature.TransitRemoteFlood).To(gomega.BeFalse())
+	})
+
 	It("keeps pod hostPort support disabled by default", func() {
 		err := runInit(app, 1, cfgFile)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -488,6 +508,7 @@ var _ = Describe("Config Operations", func() {
 			gomega.Expect(HybridOverlay.Enabled).To(gomega.BeFalse())
 			gomega.Expect(OvnKubeNode.Mode).To(gomega.Equal(types.NodeModeFull))
 			gomega.Expect(OVNKubernetesFeature.EnableTracing).To(gomega.BeFalse())
+			gomega.Expect(OVNKubernetesFeature.TransitRemoteFlood).To(gomega.BeTrue())
 			gomega.Expect(Tracing.Endpoint).To(gomega.Equal("127.0.0.1:4317"))
 			gomega.Expect(Tracing.UseTLS).To(gomega.BeFalse())
 			gomega.Expect(Tracing.PropagatedContextMode).To(gomega.Equal("linked"))

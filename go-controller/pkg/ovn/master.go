@@ -415,6 +415,9 @@ func (oc *DefaultNetworkController) syncNodes(_ context.Context, kNodes []interf
 		if err := oc.zoneICHandler.CleanupStaleNodes(kNodes); err != nil {
 			return fmt.Errorf("zoneICHandler failed to cleanup stale nodes: error: %w", err)
 		}
+		if err := oc.zoneICHandler.SyncRemotePortFlood(); err != nil {
+			return fmt.Errorf("zoneICHandler failed to sync remote port flooding: error: %w", err)
+		}
 	}
 
 	return nil
