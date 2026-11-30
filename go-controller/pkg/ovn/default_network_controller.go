@@ -254,6 +254,9 @@ func newDefaultNetworkControllerCommon(
 		svcController:              svcController,
 		gatewayTopologyFactory:     topology.NewGatewayTopologyFactory(cnci.nbClient),
 	}
+	if interval := config.OVNKubernetesFeature.ICRemoteNodeBatchInterval; interval > 0 {
+		oc.batchRemoteZoneNodes(time.Duration(interval)*time.Second, config.OVNKubernetesFeature.ICRemoteNodeBatchSize)
+	}
 	if util.IsUplinkEnabled() {
 		oc.uplinkStateController = newUplinkStateController(
 			cnci.watchFactory.UplinkStateInformer(),
@@ -361,6 +364,9 @@ func (oc *DefaultNetworkController) Start(ctx context.Context) error {
 // Stop gracefully stops the controller
 func (oc *DefaultNetworkController) Stop() {
 	oc.DeregisterNodeHandler()
+	// Queued remote node writes are dropped; the next start adds every node again.
+	oc.zoneChassisHandler.StopRemoteNodeBatching()
+	oc.zoneICHandler.StopRemoteNodeBatching()
 	if oc.dnsNameResolver != nil {
 		oc.dnsNameResolver.Shutdown()
 	}

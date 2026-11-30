@@ -1503,6 +1503,73 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	})
 
+	ginkgo.It("resyncs an unchanged remote node whose batched interconnect write failed", func() {
+		app.Action = func(ctx *cli.Context) error {
+			_, err := config.InitConfig(ctx, nil, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			oc.batchRemoteZoneNodes(50*time.Millisecond, 500)
+			ginkgo.DeferCleanup(func() {
+				oc.zoneChassisHandler.StopRemoteNodeBatching()
+				oc.zoneICHandler.StopRemoteNodeBatching()
+			})
+			gomega.Expect(nodeAnnotator.Set(util.OVNNodeEncapIPs, []string{node1.NodeIP})).To(gomega.Succeed())
+			gomega.Expect(nodeAnnotator.Set(util.OvnTransitSwitchPortAddr,
+				map[string]string{"ipv4": "100.88.0.2/16"})).To(gomega.Succeed())
+			gomega.Expect(nodeAnnotator.Run()).To(gomega.Succeed())
+			startFakeController(oc, wg)
+
+			remoteNode := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "node2",
+					Annotations: map[string]string{
+						ovnNodeID:                     "3",
+						"k8s.ovn.org/node-subnets":    `{"default":["10.1.2.0/24"]}`,
+						util.OvnTransitSwitchPortAddr: `{"ipv4":"100.88.0.3/16"}`,
+						util.OvnNodeChassisID:         "cb9ec8fa-b409-4ef3-9f42-d9283c47aac7",
+						util.OVNNodeEncapIPs:          `["1.2.3.5"]`,
+					},
+				},
+			}
+			_, err = kubeFakeClient.CoreV1().Nodes().Create(context.TODO(), remoteNode, metav1.CreateOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			remotePort := &nbdb.LogicalSwitchPort{Name: types.TransitSwitchToRouterPrefix + remoteNode.Name}
+			remotePortExists := func() error {
+				_, err := libovsdbops.GetLogicalSwitchPort(nbClient, remotePort)
+				return err
+			}
+			gomega.Eventually(remotePortExists, 10*time.Second).Should(gomega.Succeed())
+
+			ginkgo.By("losing the remote port, as a failed batched write would")
+			gomega.Expect(libovsdbops.DeleteLogicalSwitchPorts(nbClient, &nbdb.LogicalSwitch{Name: types.TransitSwitch},
+				&nbdb.LogicalSwitchPort{Name: remotePort.Name})).To(gomega.Succeed())
+			gomega.Expect(remotePortExists()).NotTo(gomega.Succeed())
+
+			ginkgo.By("expecting a plain reconcile of the unchanged node to skip the interconnect sync")
+			oc.nodeReconciler.ReconcileNetwork(remoteNode.Name, oc.GetNetworkName())
+			gomega.Consistently(remotePortExists, time.Second).ShouldNot(gomega.Succeed())
+
+			ginkgo.By("reporting the failure")
+			oc.retryRemoteZoneNodes([]string{remoteNode.Name})
+
+			ginkgo.By("expecting the reconcile of the unchanged node to write the port again")
+			gomega.Eventually(remotePortExists, 10*time.Second).Should(gomega.Succeed())
+			gomega.Eventually(func() bool {
+				_, failed := oc.syncZoneICFailed.Load(remoteNode.Name)
+				return failed
+			}).Should(gomega.BeFalse())
+			return nil
+		}
+
+		err := app.Run([]string{
+			app.Name,
+			"-cluster-subnets=" + clusterCIDR,
+			"--init-gateways",
+			"--nodeport",
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	})
+
 	ginkgo.It("retries gateway sync after NBDB outage on node update", func() {
 		// Full failure+recovery path: NBDB outage during a node-update gateway
 		// sync sets gatewaysFailed; once NBDB recovers, ReconcileNetwork drives

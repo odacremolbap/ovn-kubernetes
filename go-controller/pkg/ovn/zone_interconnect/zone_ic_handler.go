@@ -135,6 +135,17 @@ type ZoneInterconnectHandler struct {
 	networkClusterRouterName string
 	// transit switch name for the network
 	networkTransitSwitchName string
+	// remoteBatcher queues the remote node writes when batching is enabled, else nil.
+	remoteBatcher *remoteNodeBatcher[remoteZoneNode]
+}
+
+// remoteZoneNode holds the parsed inputs of a queued remote node write.
+type remoteZoneNode struct {
+	nodeID                   int
+	chassisID                string
+	nodeTransitSwitchPortIPs []*net.IPNet
+	nodeSubnets              []*net.IPNet
+	nodeGRPIPs               []*net.IPNet
 }
 
 // NewZoneInterconnectHandler returns a new ZoneInterconnectHandler object
@@ -160,7 +171,8 @@ func getTransitSwitchName(nInfo util.NetInfo) string {
 	}
 }
 
-func (zic *ZoneInterconnectHandler) createOrUpdateTransitSwitch(networkID int) error {
+// transitSwitch returns the transit switch row as createOrUpdateTransitSwitch writes it.
+func (zic *ZoneInterconnectHandler) transitSwitch(networkID int) *nbdb.LogicalSwitch {
 	externalIDs := make(map[string]string)
 	if zic.IsUserDefinedNetwork() {
 		externalIDs = getUserDefinedNetTransitSwitchExtIDs(zic.GetNetworkName(), zic.TopologyType(), zic.IsPrimaryNetwork())
@@ -170,6 +182,11 @@ func (zic *ZoneInterconnectHandler) createOrUpdateTransitSwitch(networkID int) e
 		ExternalIDs: externalIDs,
 	}
 	zic.addTransitSwitchConfig(ts, BaseTransitSwitchTunnelKey+networkID)
+	return ts
+}
+
+func (zic *ZoneInterconnectHandler) createOrUpdateTransitSwitch(networkID int) error {
+	ts := zic.transitSwitch(networkID)
 	// Create transit switch if it doesn't exist
 	if err := libovsdbops.CreateOrUpdateLogicalSwitch(zic.nbClient, ts); err != nil {
 		return fmt.Errorf("failed to create/update transit switch %s: %w", zic.networkTransitSwitchName, err)
@@ -202,10 +219,54 @@ func (zic *ZoneInterconnectHandler) ensureTransitSwitch() error {
 	return nil
 }
 
+// ensureTransitSwitchIfChanged creates or updates the transit switch only when it is missing
+// or differs from what createOrUpdateTransitSwitch writes. ensureTransitSwitch always sends
+// the update, one more NB transaction for each remote node, though it changes nothing.
+func (zic *ZoneInterconnectHandler) ensureTransitSwitchIfChanged() error {
+	want := zic.transitSwitch(zic.GetNetworkID())
+	have, err := libovsdbops.GetLogicalSwitch(zic.nbClient, &nbdb.LogicalSwitch{Name: want.Name})
+	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+		return err
+	}
+	// The update replaces other_config, and external_ids only when it sets any.
+	if err == nil && maps.Equal(have.OtherConfig, want.OtherConfig) &&
+		(len(want.ExternalIDs) == 0 || maps.Equal(have.ExternalIDs, want.ExternalIDs)) {
+		return nil
+	}
+	return zic.createOrUpdateTransitSwitch(zic.GetNetworkID())
+}
+
+// EnableRemoteNodeBatching makes AddRemoteZoneNode queue the remote node writes (transit
+// switch port, cluster router routes) and write them in one NB transaction per window, or as
+// soon as maxSize nodes are queued. onFlushError gets the nodes of a failed write, which the
+// caller must reconcile again. Call it before the handler is used. Only the default network
+// uses it: a queued write must never recreate the transit switch of a deleted network.
+func (zic *ZoneInterconnectHandler) EnableRemoteNodeBatching(window time.Duration, maxSize int, onFlushError func(nodeNames []string)) {
+	zic.remoteBatcher = newRemoteNodeBatcher("transit switch ports and routes", window, maxSize, zic.writeRemoteZoneNodes, onFlushError)
+}
+
+// StopRemoteNodeBatching drops the queued remote node writes and waits for one in flight.
+// Later remote node adds write at once.
+func (zic *ZoneInterconnectHandler) StopRemoteNodeBatching() {
+	if zic.remoteBatcher != nil {
+		zic.remoteBatcher.stop()
+	}
+}
+
+// forgetRemoteNode drops a queued remote write of the node and waits for one in flight, so
+// that what the caller writes or deletes next is not overwritten by it.
+func (zic *ZoneInterconnectHandler) forgetRemoteNode(nodeName string) {
+	if zic.remoteBatcher != nil {
+		zic.remoteBatcher.remove(nodeName)
+	}
+}
+
 // AddLocalZoneNode creates the interconnect resources in OVN NB DB for the local zone node.
 // See createLocalZoneNodeResources() below for more details.
 func (zic *ZoneInterconnectHandler) AddLocalZoneNode(node *corev1.Node) error {
 	klog.Infof("Creating interconnect resources for local zone node %s for the network %s", node.Name, zic.GetNetworkName())
+	// The node may have moved into this zone with a remote write still queued.
+	zic.forgetRemoteNode(node.Name)
 	nodeID, _ := util.GetNodeID(node)
 	if nodeID == -1 {
 		// Don't consider this node as cluster-manager has not allocated node id yet.
@@ -263,6 +324,14 @@ func (zic *ZoneInterconnectHandler) AddRemoteZoneNode(node *corev1.Node) error {
 		}
 	}
 
+	if zic.remoteBatcher != nil {
+		return zic.queueRemoteZoneNode(node, nodeID, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs)
+	}
+	return zic.writeRemoteZoneNode(start, node, nodeID, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs)
+}
+
+// writeRemoteZoneNode writes the interconnect resources of one remote zone node.
+func (zic *ZoneInterconnectHandler) writeRemoteZoneNode(start time.Time, node *corev1.Node, nodeID int, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs []*net.IPNet) error {
 	if err := zic.ensureTransitSwitch(); err != nil {
 		return fmt.Errorf("ensuring transit switch for remote zone node %s for the network %s failed : err - %w", node.Name, zic.GetNetworkName(), err)
 	}
@@ -276,9 +345,130 @@ func (zic *ZoneInterconnectHandler) AddRemoteZoneNode(node *corev1.Node) error {
 	return nil
 }
 
+// queueRemoteZoneNode queues the interconnect resources of a remote zone node. Annotation
+// errors are returned at once, as without batching.
+func (zic *ZoneInterconnectHandler) queueRemoteZoneNode(node *corev1.Node, nodeID int, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs []*net.IPNet) error {
+	chassisID, err := parseRemoteNodeChassisID(node)
+	if err != nil {
+		return fmt.Errorf("creating interconnect resources for remote zone node %s for the network %s failed : err - %w", node.Name, zic.GetNetworkName(), err)
+	}
+	entry := remoteZoneNode{
+		nodeID:                   nodeID,
+		chassisID:                chassisID,
+		nodeTransitSwitchPortIPs: nodeTransitSwitchPortIPs,
+		nodeSubnets:              nodeSubnets,
+		nodeGRPIPs:               nodeGRPIPs,
+	}
+	return zic.remoteBatcher.add(node.Name, entry, func() error {
+		return zic.writeRemoteZoneNode(time.Now(), node, nodeID, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs)
+	})
+}
+
+// writeRemoteZoneNodes writes the queued remote nodes in one NB transaction: what
+// createRemoteZoneNodeResources writes for each node, after one transit switch check. It finds
+// the existing routes with one scan of the cluster router rather than one per route, and
+// leaves routes that are already right alone.
+func (zic *ZoneInterconnectHandler) writeRemoteZoneNodes(entries map[string]remoteZoneNode) error {
+	if err := zic.ensureTransitSwitchIfChanged(); err != nil {
+		return fmt.Errorf("ensuring transit switch %s failed: %w", zic.networkTransitSwitchName, err)
+	}
+
+	nodeNames := sets.List(sets.KeySet(entries))
+	lsps := make([]*nbdb.LogicalSwitchPort, 0, len(nodeNames))
+	routes := make([]*nbdb.LogicalRouterStaticRoute, 0, 2*len(nodeNames))
+	var nodeRouterPorts []*nbdb.LogicalRouterPort
+	for _, nodeName := range nodeNames {
+		entry := entries[nodeName]
+		lsps = append(lsps, zic.remoteZoneNodePort(nodeName, entry.nodeID, entry.chassisID, entry.nodeTransitSwitchPortIPs))
+		routes = append(routes, zic.remoteNodeStaticRoutes(nodeName, entry.nodeTransitSwitchPortIPs, entry.nodeSubnets, entry.nodeGRPIPs)...)
+		// A node that moved here from the local zone still has its cluster router port.
+		lrp, err := libovsdbops.GetLogicalRouterPort(zic.nbClient, &nbdb.LogicalRouterPort{
+			Name: zic.GetNetworkScopedName(types.RouterToTransitSwitchPrefix + nodeName),
+		})
+		if err == nil {
+			nodeRouterPorts = append(nodeRouterPorts, lrp)
+		}
+	}
+
+	ops, err := libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitchWithCustomFieldsOps(zic.nbClient, nil,
+		&nbdb.LogicalSwitch{Name: zic.networkTransitSwitchName}, nil, lsps...)
+	if err != nil {
+		return fmt.Errorf("failed to build the ops of %d remote ports on %s: %w", len(lsps), zic.networkTransitSwitchName, err)
+	}
+	ops, err = zic.remoteNodeStaticRoutesOps(ops, routes)
+	if err != nil {
+		return err
+	}
+	if len(nodeRouterPorts) > 0 {
+		ops, err = libovsdbops.DeleteLogicalRouterPortsOps(zic.nbClient, ops, &nbdb.LogicalRouter{Name: zic.networkClusterRouterName}, nodeRouterPorts...)
+		if err != nil {
+			return fmt.Errorf("failed to build the deletion of %d cluster router ports of remote nodes: %w", len(nodeRouterPorts), err)
+		}
+	}
+	_, err = libovsdbops.TransactAndCheck(zic.nbClient, ops)
+	return err
+}
+
+// remoteNodeStaticRoutesOps returns the ops that create or update the given routes on the
+// cluster router, as CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps does for each one
+// with a same-prefix predicate: the first existing route with the prefix is updated and the
+// others are deleted. If two routes share a prefix, the later one is written.
+func (zic *ZoneInterconnectHandler) remoteNodeStaticRoutesOps(ops []ovsdb.Operation, routes []*nbdb.LogicalRouterStaticRoute) ([]ovsdb.Operation, error) {
+	wanted := make(map[string]*nbdb.LogicalRouterStaticRoute, len(routes))
+	for _, route := range routes {
+		wanted[route.IPPrefix] = route
+	}
+	existing, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(zic.nbClient,
+		&nbdb.LogicalRouter{Name: zic.networkClusterRouterName},
+		func(route *nbdb.LogicalRouterStaticRoute) bool {
+			_, ok := wanted[route.IPPrefix]
+			return ok
+		})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the static routes of router %s: %w", zic.networkClusterRouterName, err)
+	}
+	// existing keeps the router's route order, so the first route per prefix is the one
+	// CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps would keep.
+	existingByPrefix := make(map[string][]*nbdb.LogicalRouterStaticRoute, len(existing))
+	for _, route := range existing {
+		existingByPrefix[route.IPPrefix] = append(existingByPrefix[route.IPPrefix], route)
+	}
+
+	var newRoutes, duplicates []*nbdb.LogicalRouterStaticRoute
+	for _, prefix := range sets.List(sets.KeySet(wanted)) {
+		route := wanted[prefix]
+		found := existingByPrefix[prefix]
+		if len(found) == 0 {
+			newRoutes = append(newRoutes, route)
+			continue
+		}
+		duplicates = append(duplicates, found[1:]...)
+		if found[0].Nexthop == route.Nexthop && maps.Equal(found[0].ExternalIDs, route.ExternalIDs) {
+			continue
+		}
+		route.UUID = found[0].UUID
+		ops, err = libovsdbops.CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(zic.nbClient, ops, zic.networkClusterRouterName, route, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build the update of static route %s - %s on router %s: %w", route.IPPrefix, route.Nexthop, zic.networkClusterRouterName, err)
+		}
+	}
+	if len(duplicates) > 0 {
+		ops, err = libovsdbops.DeleteLogicalRouterStaticRoutesOps(zic.nbClient, ops, zic.networkClusterRouterName, duplicates...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build the deletion of %d duplicate static routes on router %s: %w", len(duplicates), zic.networkClusterRouterName, err)
+		}
+	}
+	ops, err = libovsdbops.CreateLogicalRouterStaticRoutesOps(zic.nbClient, ops, zic.networkClusterRouterName, newRoutes...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build the creation of %d static routes on router %s: %w", len(newRoutes), zic.networkClusterRouterName, err)
+	}
+	return ops, nil
+}
+
 // DeleteNode deletes the local zone node or remote zone node resources
 func (zic *ZoneInterconnectHandler) DeleteNode(node *corev1.Node) error {
 	klog.Infof("Deleting interconnect resources for the node %s for the network %s", node.Name, zic.GetNetworkName())
+	zic.forgetRemoteNode(node.Name)
 
 	return zic.cleanupNode(node.Name)
 }
@@ -509,38 +699,13 @@ func (zic *ZoneInterconnectHandler) createLocalZoneNodeResources(node *corev1.No
 //   - binds the remote port to the node remote chassis in SBDB
 //   - adds static routes for the remote node via the remote port ip in the ovn_cluster_router
 func (zic *ZoneInterconnectHandler) createRemoteZoneNodeResources(node *corev1.Node, nodeID int, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs []*net.IPNet) error {
-	transitRouterPortMac := util.IPAddrToHWAddr(nodeTransitSwitchPortIPs[0].IP)
-	var transitRouterPortNetworks []string
-	for _, ip := range nodeTransitSwitchPortIPs {
-		transitRouterPortNetworks = append(transitRouterPortNetworks, ip.String())
-	}
-
-	remotePortAddr := transitRouterPortMac.String()
-	for _, tsNetwork := range transitRouterPortNetworks {
-		remotePortAddr = remotePortAddr + " " + tsNetwork
-	}
-
-	chassisID, err := util.ParseNodeChassisIDAnnotation(node)
+	chassisID, err := parseRemoteNodeChassisID(node)
 	if err != nil {
-		if util.IsAnnotationNotSetError(err) {
-			// remote node may not have the annotation yet, suppress it
-			return types.NewSuppressedError(err)
-		}
-		return fmt.Errorf("failed to parse node chassis-id for node %s: %w", node.Name, err)
+		return err
 	}
 
-	lspOptions := map[string]string{
-		libovsdbops.RequestedTnlKey:  strconv.Itoa(nodeID),
-		libovsdbops.RequestedChassis: chassisID,
-	}
-	setRemotePortFlood(lspOptions)
-	// Store the node name in the external_ids column for book keeping
-	externalIDs := map[string]string{
-		"node": node.Name,
-	}
-
-	remotePortName := zic.GetNetworkScopedName(types.TransitSwitchToRouterPrefix + node.Name)
-	if err := zic.addNodeLogicalSwitchPort(zic.networkTransitSwitchName, remotePortName, lportTypeRemote, []string{remotePortAddr}, lspOptions, externalIDs); err != nil {
+	lsp := zic.remoteZoneNodePort(node.Name, nodeID, chassisID, nodeTransitSwitchPortIPs)
+	if err := zic.addNodeLogicalSwitchPort(zic.networkTransitSwitchName, lsp.Name, lsp.Type, lsp.Addresses, lsp.Options, lsp.ExternalIDs); err != nil {
 		return err
 	}
 
@@ -551,6 +716,45 @@ func (zic *ZoneInterconnectHandler) createRemoteZoneNodeResources(node *corev1.N
 	// Cleanup the logical router port connecting to the transit switch for the remote node (if present)
 	// Cleanup would be required when a local zone node moves to a remote zone.
 	return zic.cleanupNodeClusterRouterPort(node.Name)
+}
+
+// parseRemoteNodeChassisID returns the chassis ID of a remote node. A missing annotation is
+// a suppressed error: the node may not have it yet.
+func parseRemoteNodeChassisID(node *corev1.Node) (string, error) {
+	chassisID, err := util.ParseNodeChassisIDAnnotation(node)
+	if err != nil {
+		if util.IsAnnotationNotSetError(err) {
+			// remote node may not have the annotation yet, suppress it
+			return "", types.NewSuppressedError(err)
+		}
+		return "", fmt.Errorf("failed to parse node chassis-id for node %s: %w", node.Name, err)
+	}
+	return chassisID, nil
+}
+
+// remoteZoneNodePort returns the transit switch port of a remote node, bound to the node's
+// chassis.
+func (zic *ZoneInterconnectHandler) remoteZoneNodePort(nodeName string, nodeID int, chassisID string, nodeTransitSwitchPortIPs []*net.IPNet) *nbdb.LogicalSwitchPort {
+	remotePortAddr := util.IPAddrToHWAddr(nodeTransitSwitchPortIPs[0].IP).String()
+	for _, ip := range nodeTransitSwitchPortIPs {
+		remotePortAddr = remotePortAddr + " " + ip.String()
+	}
+
+	options := map[string]string{
+		libovsdbops.RequestedTnlKey:  strconv.Itoa(nodeID),
+		libovsdbops.RequestedChassis: chassisID,
+	}
+	setRemotePortFlood(options)
+	return &nbdb.LogicalSwitchPort{
+		Name:      zic.GetNetworkScopedName(types.TransitSwitchToRouterPrefix + nodeName),
+		Type:      lportTypeRemote,
+		Addresses: []string{remotePortAddr},
+		Options:   options,
+		// Store the node name in the external_ids column for book keeping
+		ExternalIDs: map[string]string{
+			"node": nodeName,
+		},
+	}
 }
 
 // setRemotePortFlood sets options:receive_multicast=false on a remote node's transit switch
@@ -749,15 +953,8 @@ func (zic *ZoneInterconnectHandler) cleanupNodeTransitSwitchPort(nodeName string
 // ip4.dst == 100.64.0.2/16 , nexthop = 100.88.0.2  (only for default primary network)
 func (zic *ZoneInterconnectHandler) addRemoteNodeStaticRoutes(node *corev1.Node, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs []*net.IPNet) error {
 	ops := make([]ovsdb.Operation, 0, 2)
-	addRoute := func(prefix, nexthop string) error {
-		logicalRouterStaticRoute := nbdb.LogicalRouterStaticRoute{
-			ExternalIDs: map[string]string{
-				"ic-node":               node.Name,
-				types.NetworkExternalID: zic.GetNetworkName(),
-			},
-			Nexthop:  nexthop,
-			IPPrefix: prefix,
-		}
+	for _, route := range zic.remoteNodeStaticRoutes(node.Name, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs) {
+		prefix := route.IPPrefix
 		// Note that because logical router static routes were originally created without types.NetworkExternalID
 		// external-ids, skip types.NetworkExternalID check in the predicate function to replace existing static route
 		// with correct external-ids on an upgrade scenario.
@@ -765,31 +962,36 @@ func (zic *ZoneInterconnectHandler) addRemoteNodeStaticRoutes(node *corev1.Node,
 			return lrsr.IPPrefix == prefix
 		}
 		var err error
-		ops, err = libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps(zic.nbClient, ops, zic.networkClusterRouterName, &logicalRouterStaticRoute, p)
+		ops, err = libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps(zic.nbClient, ops, zic.networkClusterRouterName, route, p)
 		if err != nil {
-			return fmt.Errorf("failed to create static route ops: %w", err)
-		}
-		return nil
-	}
-
-	nodeSubnetStaticRoutes := zic.getStaticRoutes(nodeSubnets, nodeTransitSwitchPortIPs, false)
-	for _, staticRoute := range nodeSubnetStaticRoutes {
-		if err := addRoute(staticRoute.prefix, staticRoute.nexthop); err != nil {
-			return fmt.Errorf("error adding static route %s - %s to the router %s : %w", staticRoute.prefix, staticRoute.nexthop, zic.networkClusterRouterName, err)
-		}
-	}
-
-	if len(nodeGRPIPs) > 0 {
-		nodeGRPIPStaticRoutes := zic.getStaticRoutes(nodeGRPIPs, nodeTransitSwitchPortIPs, true)
-		for _, staticRoute := range nodeGRPIPStaticRoutes {
-			if err := addRoute(staticRoute.prefix, staticRoute.nexthop); err != nil {
-				return fmt.Errorf("error adding static route %s - %s to the router %s : %w", staticRoute.prefix, staticRoute.nexthop, zic.networkClusterRouterName, err)
-			}
+			return fmt.Errorf("error adding static route %s - %s to the router %s : %w", route.IPPrefix, route.Nexthop, zic.networkClusterRouterName,
+				fmt.Errorf("failed to create static route ops: %w", err))
 		}
 	}
 
 	_, err := libovsdbops.TransactAndCheck(zic.nbClient, ops)
 	return err
+}
+
+// remoteNodeStaticRoutes returns the cluster router routes to a remote node through its
+// transit switch port: to its subnets and, when it has gateway router port IPs, to those.
+func (zic *ZoneInterconnectHandler) remoteNodeStaticRoutes(nodeName string, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs []*net.IPNet) []*nbdb.LogicalRouterStaticRoute {
+	staticRoutes := zic.getStaticRoutes(nodeSubnets, nodeTransitSwitchPortIPs, false)
+	if len(nodeGRPIPs) > 0 {
+		staticRoutes = append(staticRoutes, zic.getStaticRoutes(nodeGRPIPs, nodeTransitSwitchPortIPs, true)...)
+	}
+	routes := make([]*nbdb.LogicalRouterStaticRoute, 0, len(staticRoutes))
+	for _, staticRoute := range staticRoutes {
+		routes = append(routes, &nbdb.LogicalRouterStaticRoute{
+			ExternalIDs: map[string]string{
+				"ic-node":               nodeName,
+				types.NetworkExternalID: zic.GetNetworkName(),
+			},
+			Nexthop:  staticRoute.nexthop,
+			IPPrefix: staticRoute.prefix,
+		})
+	}
+	return routes
 }
 
 // deleteLocalNodeStaticRoutes deletes the static routes added by the function addRemoteNodeStaticRoutes

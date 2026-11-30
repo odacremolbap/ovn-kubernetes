@@ -420,6 +420,39 @@ var _ = Describe("Config Operations", func() {
 		gomega.Expect(OVNKubernetesFeature.TransitRemoteFlood).To(gomega.BeFalse())
 	})
 
+	It("writes remote nodes one by one by default", func() {
+		err := runInit(app, 1, cfgFile)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(OVNKubernetesFeature.ICRemoteNodeBatchInterval).To(gomega.Equal(0))
+		gomega.Expect(OVNKubernetesFeature.ICRemoteNodeBatchSize).To(gomega.Equal(500))
+	})
+
+	It("batches remote node writes from the config file", func() {
+		_, err := cfgFile.WriteString("[ovnkubernetesfeature]\nic-remote-node-batch-interval=60\nic-remote-node-batch-size=250\n")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		err = runInit(app, 1, cfgFile, "--config-file="+cfgFile.Name())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(OVNKubernetesFeature.ICRemoteNodeBatchInterval).To(gomega.Equal(60))
+		gomega.Expect(OVNKubernetesFeature.ICRemoteNodeBatchSize).To(gomega.Equal(250))
+	})
+
+	It("batches remote node writes from the command line", func() {
+		err := runInit(app, 1, cfgFile, "--ic-remote-node-batch-interval=30")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(OVNKubernetesFeature.ICRemoteNodeBatchInterval).To(gomega.Equal(30))
+		gomega.Expect(OVNKubernetesFeature.ICRemoteNodeBatchSize).To(gomega.Equal(500))
+	})
+
+	It("rejects a negative remote node batch interval", func() {
+		err := runInit(app, 1, cfgFile, "--ic-remote-node-batch-interval=-1")
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("invalid ic-remote-node-batch-interval -1")))
+	})
+
+	It("rejects an empty remote node batch while batching", func() {
+		err := runInit(app, 1, cfgFile, "--ic-remote-node-batch-interval=60", "--ic-remote-node-batch-size=0")
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("invalid ic-remote-node-batch-size 0")))
+	})
+
 	It("keeps pod hostPort support disabled by default", func() {
 		err := runInit(app, 1, cfgFile)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())

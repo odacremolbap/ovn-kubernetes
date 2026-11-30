@@ -389,6 +389,24 @@ false
 			<td>Users other than ovnkube-cluster-manager allowed to write the hybrid overlay node subnet annotation</td>
 		</tr>
 		<tr>
+			<td>global.icRemoteNodeBatchInterval</td>
+			<td>int</td>
+			<td><pre lang="json">
+0
+</pre>
+</td>
+			<td>Seconds that the default network's ovnkube-controller queues the interconnect writes of remote nodes (SB Chassis, transit switch port and routes) before it writes them in one SB and one NB transaction, so a wave of node joins costs about one OVN recompute per interval instead of one or more per node. A new node becomes reachable up to this much later. 0 writes each remote node at once.</td>
+		</tr>
+		<tr>
+			<td>global.icRemoteNodeBatchSize</td>
+			<td>int</td>
+			<td><pre lang="json">
+500
+</pre>
+</td>
+			<td>Queued remote nodes that are written before the interval ends. Only used when icRemoteNodeBatchInterval is above 0.</td>
+		</tr>
+		<tr>
 			<td>global.image</td>
 			<td>object</td>
 			<td><pre lang="json">

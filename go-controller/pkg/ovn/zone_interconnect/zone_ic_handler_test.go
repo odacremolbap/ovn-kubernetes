@@ -4,9 +4,14 @@
 package zoneinterconnect
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
 	"github.com/onsi/ginkgo/v2"
@@ -15,8 +20,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -1602,5 +1609,452 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		})
 
+	})
+})
+
+// countingClient counts the transactions sent through a libovsdb client. Batches are written
+// on their own goroutines, so the count is atomic.
+type countingClient struct {
+	libovsdbclient.Client
+	transactions atomic.Int32
+}
+
+func (c *countingClient) Transact(ctx context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	c.transactions.Add(1)
+	return c.Client.Transact(ctx, ops...)
+}
+
+// newBatchTestNode returns remote node i with every annotation a remote node add reads. Node
+// IDs start at 3, after the local node's 2.
+func newBatchTestNode(i int) *corev1.Node {
+	id := i + 3
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("remote%04d", i),
+			Annotations: map[string]string{
+				ovnNodeChassisIDAnnotation:         fmt.Sprintf("00000000-0000-4000-8000-%012d", id),
+				ovnNodeIDAnnotaton:                 strconv.Itoa(id),
+				ovnNodeSubnetsAnnotation:           fmt.Sprintf("{\"default\":[\"10.%d.%d.0/24\"]}", 100+id/256, id%256),
+				ovnTransitSwitchPortAddrAnnotation: fmt.Sprintf("{\"ipv4\":\"100.88.%d.%d/16\"}", id/256, id%256),
+				ovnNodeNetworkIDsAnnotation:        "{\"default\":\"0\"}",
+				"k8s.ovn.org/node-encap-ips":       fmt.Sprintf("[\"10.0.%d.%d\"]", id/256, id%256),
+			},
+		},
+	}
+}
+
+func remotePortNames(nbClient libovsdbclient.Client) sets.Set[string] {
+	lsps, err := libovsdbops.FindLogicalSwitchPortWithPredicate(nbClient, func(lsp *nbdb.LogicalSwitchPort) bool {
+		return lsp.Type == lportTypeRemote
+	})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	names := sets.New[string]()
+	for _, lsp := range lsps {
+		names.Insert(lsp.Name)
+	}
+	return names
+}
+
+// remoteRouteNodes counts the interconnect routes of each remote node.
+func remoteRouteNodes(nbClient libovsdbclient.Client) map[string]int {
+	routes, err := libovsdbops.FindLogicalRouterStaticRoutesWithPredicate(nbClient, func(route *nbdb.LogicalRouterStaticRoute) bool {
+		return route.ExternalIDs["ic-node"] != ""
+	})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	counts := map[string]int{}
+	for _, route := range routes {
+		counts[route.ExternalIDs["ic-node"]]++
+	}
+	return counts
+}
+
+func remoteChassisHosts(sbClient libovsdbclient.Client) sets.Set[string] {
+	chassis, err := libovsdbops.ListChassis(sbClient)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	hosts := sets.New[string]()
+	for _, ch := range chassis {
+		if ch.OtherConfig["is-remote"] == "true" {
+			hosts.Insert(ch.Hostname)
+		}
+	}
+	return hosts
+}
+
+func transitPortName(node *corev1.Node) string {
+	return types.TransitSwitchToRouterPrefix + node.Name
+}
+
+var _ = ginkgo.Describe("Zone Interconnect remote node batching", func() {
+	var (
+		app             *cli.App
+		libovsdbCleanup *libovsdbtest.Context
+		nbClient        libovsdbclient.Client
+		sbClient        libovsdbclient.Client
+		nbCounter       *countingClient
+		sbCounter       *countingClient
+		zic             *ZoneInterconnectHandler
+		zch             *ZoneChassisHandler
+		failedMu        sync.Mutex
+		failedNodes     []string
+	)
+
+	onFlushError := func(nodeNames []string) {
+		failedMu.Lock()
+		defer failedMu.Unlock()
+		failedNodes = append(failedNodes, nodeNames...)
+	}
+	// takeFailed returns the nodes of failed batches reported so far and forgets them.
+	takeFailed := func() []string {
+		failedMu.Lock()
+		defer failedMu.Unlock()
+		nodeNames := failedNodes
+		failedNodes = nil
+		return nodeNames
+	}
+	clusterRouterNBDB := func() []libovsdbtest.TestData {
+		return []libovsdbtest.TestData{newClusterJoinSwitch(), newOVNClusterRouter(types.DefaultNetworkName)}
+	}
+
+	// run runs body against fresh databases holding nbData, with handlers that count their
+	// transactions and an existing transit switch.
+	run := func(nbData []libovsdbtest.TestData, body func()) {
+		app.Action = func(ctx *cli.Context) error {
+			_, err := config.InitConfig(ctx, nil, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			nbClient, sbClient, libovsdbCleanup, err = libovsdbtest.NewNBSBTestHarness(libovsdbtest.TestSetup{NBData: nbData})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			nbCounter = &countingClient{Client: nbClient}
+			sbCounter = &countingClient{Client: sbClient}
+			zic = NewZoneInterconnectHandler(&util.DefaultNetInfo{}, nbCounter, sbCounter, nil)
+			zch = NewZoneChassisHandler(sbCounter)
+			gomega.Expect(zic.createOrUpdateTransitSwitch(0)).To(gomega.Succeed())
+			body()
+			return nil
+		}
+		gomega.Expect(app.Run([]string{
+			app.Name,
+			"-cluster-subnets=10.1.0.0/16",
+			"-init-cluster-manager",
+			"-zone-join-switch-subnets=100.64.0.0/16/19",
+		})).To(gomega.Succeed())
+	}
+
+	ginkgo.BeforeEach(func() {
+		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		app = cli.NewApp()
+		app.Name = "test"
+		app.Flags = config.Flags
+		libovsdbCleanup = nil
+		zic, zch = nil, nil
+		takeFailed()
+	})
+
+	ginkgo.AfterEach(func() {
+		// Stop the batchers first, so no write runs against closed databases.
+		if zic != nil {
+			zic.StopRemoteNodeBatching()
+		}
+		if zch != nil {
+			zch.StopRemoteNodeBatching()
+		}
+		if libovsdbCleanup != nil {
+			libovsdbCleanup.Cleanup()
+		}
+	})
+
+	ginkgo.It("writes 1000 remote nodes in 2 SB and 2 NB transactions", func() {
+		run(clusterRouterNBDB(), func() {
+			zch.EnableRemoteNodeBatching(time.Hour, 500, onFlushError)
+			zic.EnableRemoteNodeBatching(time.Hour, 500, onFlushError)
+			nbCounter.transactions.Store(0)
+			sbCounter.transactions.Store(0)
+
+			wantPorts := sets.New[string]()
+			wantHosts := sets.New[string]()
+			for i := 0; i < 1000; i++ {
+				node := newBatchTestNode(i)
+				gomega.Expect(zch.AddRemoteZoneNode(node)).To(gomega.Succeed())
+				gomega.Expect(zic.AddRemoteZoneNode(node)).To(gomega.Succeed())
+				wantPorts.Insert(transitPortName(node))
+				wantHosts.Insert(node.Name)
+			}
+
+			gomega.Eventually(func() sets.Set[string] { return remotePortNames(nbClient) }, 60*time.Second).Should(gomega.Equal(wantPorts))
+			gomega.Eventually(func() sets.Set[string] { return remoteChassisHosts(sbClient) }, 60*time.Second).Should(gomega.Equal(wantHosts))
+			gomega.Expect(nbCounter.transactions.Load()).To(gomega.Equal(int32(2)))
+			gomega.Expect(sbCounter.transactions.Load()).To(gomega.Equal(int32(2)))
+			gomega.Expect(takeFailed()).To(gomega.BeEmpty())
+
+			ginkgo.By("writing the same rows as one remote node add without batching")
+			routeNodes := remoteRouteNodes(nbClient)
+			gomega.Expect(routeNodes).To(gomega.HaveLen(1000))
+			for _, count := range routeNodes {
+				gomega.Expect(count).To(gomega.Equal(2))
+			}
+			last := newBatchTestNode(999)
+			lsp, err := libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: transitPortName(last)})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(lsp.Addresses).To(gomega.Equal([]string{"0a:58:64:58:03:ea 100.88.3.234/16"}))
+			gomega.Expect(lsp.Options).To(gomega.Equal(map[string]string{
+				libovsdbops.RequestedTnlKey:  "1002",
+				libovsdbops.RequestedChassis: "00000000-0000-4000-8000-000000001002",
+			}))
+			gomega.Expect(lsp.ExternalIDs).To(gomega.Equal(map[string]string{"node": last.Name}))
+			routes, err := libovsdbops.FindLogicalRouterStaticRoutesWithPredicate(nbClient, func(route *nbdb.LogicalRouterStaticRoute) bool {
+				return route.ExternalIDs["ic-node"] == last.Name
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			prefixes := map[string]string{}
+			for _, route := range routes {
+				prefixes[route.IPPrefix] = route.Nexthop
+				gomega.Expect(route.ExternalIDs).To(gomega.HaveKeyWithValue(types.NetworkExternalID, types.DefaultNetworkName))
+			}
+			gomega.Expect(prefixes).To(gomega.Equal(map[string]string{
+				"10.103.234.0/24": "100.88.3.234",
+				"100.64.3.234/32": "100.88.3.234",
+			}))
+			chassis, err := libovsdbops.GetChassis(sbClient, &sbdb.Chassis{Name: "00000000-0000-4000-8000-000000001002"})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(chassis.Encaps).To(gomega.HaveLen(1))
+			encap := &sbdb.Encap{UUID: chassis.Encaps[0]}
+			gomega.Expect(sbClient.Get(context.Background(), encap)).To(gomega.Succeed())
+			gomega.Expect(encap.IP).To(gomega.Equal("10.0.3.234"))
+			gomega.Expect(encap.Options).To(gomega.HaveKeyWithValue("csum", "true"))
+		})
+	})
+
+	ginkgo.It("leaves no rows for a node deleted before its batch is written", func() {
+		run(clusterRouterNBDB(), func() {
+			zch.EnableRemoteNodeBatching(time.Hour, 500, onFlushError)
+			zic.EnableRemoteNodeBatching(time.Hour, 500, onFlushError)
+			deleted, kept := newBatchTestNode(0), newBatchTestNode(1)
+			for _, node := range []*corev1.Node{deleted, kept} {
+				gomega.Expect(zch.AddRemoteZoneNode(node)).To(gomega.Succeed())
+				gomega.Expect(zic.AddRemoteZoneNode(node)).To(gomega.Succeed())
+			}
+			gomega.Expect(zic.DeleteNode(deleted)).To(gomega.Succeed())
+			gomega.Expect(zch.DeleteRemoteZoneNode(deleted)).To(gomega.Succeed())
+
+			zic.remoteBatcher.flush()
+			zch.remoteBatcher.flush()
+			gomega.Expect(remotePortNames(nbClient)).To(gomega.Equal(sets.New(transitPortName(kept))))
+			gomega.Expect(remoteRouteNodes(nbClient)).To(gomega.Equal(map[string]int{kept.Name: 2}))
+			gomega.Expect(remoteChassisHosts(sbClient)).To(gomega.Equal(sets.New(kept.Name)))
+		})
+	})
+
+	ginkgo.It("hands every node of a failed batch back, then writes each on its own until it succeeds", func() {
+		// Without the cluster router the routes of the batch cannot be built.
+		run([]libovsdbtest.TestData{newClusterJoinSwitch()}, func() {
+			zic.EnableRemoteNodeBatching(time.Hour, 3, onFlushError)
+			nodes := []*corev1.Node{newBatchTestNode(0), newBatchTestNode(1), newBatchTestNode(2)}
+			for _, node := range nodes {
+				gomega.Expect(zic.AddRemoteZoneNode(node)).To(gomega.Succeed())
+			}
+			gomega.Eventually(takeFailed).Should(gomega.Equal([]string{nodes[0].Name, nodes[1].Name, nodes[2].Name}))
+			gomega.Expect(remotePortNames(nbClient)).To(gomega.BeEmpty())
+
+			ginkgo.By("writing a failed node at once on its next add")
+			gomega.Expect(libovsdbops.CreateOrUpdateLogicalRouter(nbClient, newOVNClusterRouter(types.DefaultNetworkName))).To(gomega.Succeed())
+			for _, node := range nodes {
+				gomega.Expect(zic.AddRemoteZoneNode(node)).To(gomega.Succeed())
+				gomega.Expect(remotePortNames(nbClient)).To(gomega.HaveKey(transitPortName(node)))
+			}
+			gomega.Expect(remoteRouteNodes(nbClient)).To(gomega.HaveLen(3))
+
+			ginkgo.By("queueing it again once it has been written")
+			nbCounter.transactions.Store(0)
+			gomega.Expect(zic.AddRemoteZoneNode(nodes[0])).To(gomega.Succeed())
+			added := newBatchTestNode(3)
+			gomega.Expect(zic.AddRemoteZoneNode(added)).To(gomega.Succeed())
+			gomega.Expect(nbCounter.transactions.Load()).To(gomega.BeZero())
+			gomega.Expect(remotePortNames(nbClient)).NotTo(gomega.HaveKey(transitPortName(added)))
+			zic.remoteBatcher.flush()
+			gomega.Expect(nbCounter.transactions.Load()).To(gomega.Equal(int32(1)))
+			gomega.Expect(remotePortNames(nbClient)).To(gomega.HaveKey(transitPortName(added)))
+			gomega.Expect(takeFailed()).To(gomega.BeEmpty())
+		})
+	})
+
+	ginkgo.It("writes the chassis of a failed batch one by one, so one bad node does not block the rest", func() {
+		run(clusterRouterNBDB(), func() {
+			zch.EnableRemoteNodeBatching(time.Hour, 2, onFlushError)
+			// Two new encaps with the same type and IP break the Encap index, which fails the
+			// whole SB transaction. Written one by one, the second chassis reuses the encap.
+			first, second := newBatchTestNode(0), newBatchTestNode(1)
+			second.Annotations["k8s.ovn.org/node-encap-ips"] = first.Annotations["k8s.ovn.org/node-encap-ips"]
+			gomega.Expect(zch.AddRemoteZoneNode(first)).To(gomega.Succeed())
+			gomega.Expect(zch.AddRemoteZoneNode(second)).To(gomega.Succeed())
+			gomega.Eventually(takeFailed).Should(gomega.Equal([]string{first.Name, second.Name}))
+			gomega.Expect(remoteChassisHosts(sbClient)).To(gomega.BeEmpty())
+
+			gomega.Expect(zch.AddRemoteZoneNode(first)).To(gomega.Succeed())
+			gomega.Expect(zch.AddRemoteZoneNode(second)).To(gomega.Succeed())
+			gomega.Expect(remoteChassisHosts(sbClient)).To(gomega.Equal(sets.New(first.Name, second.Name)))
+		})
+	})
+
+	ginkgo.It("keeps the per-node writes when batching is off", func() {
+		run(clusterRouterNBDB(), func() {
+			node := newBatchTestNode(0)
+			nbCounter.transactions.Store(0)
+			sbCounter.transactions.Store(0)
+			gomega.Expect(zch.AddRemoteZoneNode(node)).To(gomega.Succeed())
+			gomega.Expect(sbCounter.transactions.Load()).To(gomega.Equal(int32(1)))
+			gomega.Expect(remoteChassisHosts(sbClient)).To(gomega.Equal(sets.New(node.Name)))
+
+			// The transit switch update (a no-op here), the port, and both routes.
+			gomega.Expect(zic.AddRemoteZoneNode(node)).To(gomega.Succeed())
+			gomega.Expect(nbCounter.transactions.Load()).To(gomega.Equal(int32(3)))
+			gomega.Expect(remotePortNames(nbClient)).To(gomega.Equal(sets.New(transitPortName(node))))
+			gomega.Expect(remoteRouteNodes(nbClient)).To(gomega.Equal(map[string]int{node.Name: 2}))
+		})
+	})
+
+	ginkgo.It("fixes the routes and ports of a node that moved here from the local zone", func() {
+		run(clusterRouterNBDB(), func() {
+			node := newBatchTestNode(0)
+			const subnetPrefix, grPrefix, nexthop = "10.100.3.0/24", "100.64.0.3/32", "100.88.0.3"
+			routerPortName := types.RouterToTransitSwitchPrefix + node.Name
+			routerRoutes := func(prefixes ...string) []*nbdb.LogicalRouterStaticRoute {
+				router := &nbdb.LogicalRouter{Name: types.OVNClusterRouter}
+				routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient, router,
+					func(route *nbdb.LogicalRouterStaticRoute) bool { return sets.New(prefixes...).Has(route.IPPrefix) })
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				return routes
+			}
+
+			ginkgo.By("starting from a node of the local zone, with a router port and a router-type transit port")
+			gomega.Expect(zic.AddLocalZoneNode(node)).To(gomega.Succeed())
+			_, err := libovsdbops.GetLogicalRouterPort(nbClient, &nbdb.LogicalRouterPort{Name: routerPortName})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			ginkgo.By("adding two stale routes for its subnet and a gateway router route without the network ID")
+			var ops []ovsdb.Operation
+			for _, route := range []*nbdb.LogicalRouterStaticRoute{
+				{IPPrefix: subnetPrefix, Nexthop: "100.88.0.99", ExternalIDs: map[string]string{"ic-node": "gone1", types.NetworkExternalID: types.DefaultNetworkName}},
+				{IPPrefix: subnetPrefix, Nexthop: "100.88.0.98", ExternalIDs: map[string]string{"ic-node": "gone2", types.NetworkExternalID: types.DefaultNetworkName}},
+				{IPPrefix: grPrefix, Nexthop: nexthop, ExternalIDs: map[string]string{"ic-node": node.Name}},
+			} {
+				ops, err = libovsdbops.CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(nbClient, ops, types.OVNClusterRouter, route, nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+			_, err = libovsdbops.TransactAndCheck(nbClient, ops)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(routerRoutes(subnetPrefix)).To(gomega.HaveLen(2))
+			grRoutes := routerRoutes(grPrefix)
+			gomega.Expect(grRoutes).To(gomega.HaveLen(1))
+
+			ginkgo.By("writing it as a remote node in a batch")
+			zic.EnableRemoteNodeBatching(time.Hour, 500, onFlushError)
+			gomega.Expect(zic.AddRemoteZoneNode(node)).To(gomega.Succeed())
+			zic.remoteBatcher.flush()
+			gomega.Expect(takeFailed()).To(gomega.BeEmpty())
+
+			wantExternalIDs := map[string]string{"ic-node": node.Name, types.NetworkExternalID: types.DefaultNetworkName}
+			routes := routerRoutes(subnetPrefix, grPrefix)
+			gomega.Expect(routes).To(gomega.HaveLen(2))
+			for _, route := range routes {
+				gomega.Expect(route.Nexthop).To(gomega.Equal(nexthop))
+				gomega.Expect(route.ExternalIDs).To(gomega.Equal(wantExternalIDs))
+				if route.IPPrefix == grPrefix {
+					// Updated in place rather than replaced.
+					gomega.Expect(route.UUID).To(gomega.Equal(grRoutes[0].UUID))
+				}
+			}
+			_, err = libovsdbops.GetLogicalRouterPort(nbClient, &nbdb.LogicalRouterPort{Name: routerPortName})
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound))
+			lsp, err := libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: transitPortName(node)})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(lsp.Type).To(gomega.Equal(lportTypeRemote))
+			gomega.Expect(lsp.Options).To(gomega.Equal(map[string]string{
+				libovsdbops.RequestedTnlKey:  "3",
+				libovsdbops.RequestedChassis: "00000000-0000-4000-8000-000000000003",
+			}))
+		})
+	})
+
+	ginkgo.It("drops the queued remote writes of a node that moves to the local zone", func() {
+		run(clusterRouterNBDB(), func() {
+			zch.EnableRemoteNodeBatching(time.Hour, 500, onFlushError)
+			zic.EnableRemoteNodeBatching(time.Hour, 500, onFlushError)
+			node := newBatchTestNode(0)
+			gomega.Expect(zch.AddRemoteZoneNode(node)).To(gomega.Succeed())
+			gomega.Expect(zic.AddRemoteZoneNode(node)).To(gomega.Succeed())
+			gomega.Expect(zch.AddLocalZoneNode(node)).To(gomega.Succeed())
+			gomega.Expect(zic.AddLocalZoneNode(node)).To(gomega.Succeed())
+
+			zic.remoteBatcher.flush()
+			zch.remoteBatcher.flush()
+			lsp, err := libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: transitPortName(node)})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(lsp.Type).To(gomega.Equal(lportTypeRouter))
+			gomega.Expect(remoteRouteNodes(nbClient)).To(gomega.BeEmpty())
+			gomega.Expect(remoteChassisHosts(sbClient)).To(gomega.BeEmpty())
+			gomega.Expect(takeFailed()).To(gomega.BeEmpty())
+		})
+	})
+
+	ginkgo.It("is race free with 15 node workers and concurrent flushes", func() {
+		run(clusterRouterNBDB(), func() {
+			zch.EnableRemoteNodeBatching(20*time.Millisecond, 25, onFlushError)
+			zic.EnableRemoteNodeBatching(20*time.Millisecond, 25, onFlushError)
+
+			// Like the node controller: 15 workers, whose handler calls for one network are
+			// serialized by the network lock, while batches are written on their own goroutines.
+			const workers, nodesPerWorker = 15, 20
+			var networkLock sync.Mutex
+			locked := func(calls ...func() error) {
+				networkLock.Lock()
+				defer networkLock.Unlock()
+				for _, call := range calls {
+					gomega.Expect(call()).To(gomega.Succeed())
+				}
+			}
+			nodes := make([]*corev1.Node, workers*nodesPerWorker)
+			nodesByName := map[string]*corev1.Node{}
+			wantPorts := sets.New[string]()
+			wantHosts := sets.New[string]()
+			for i := range nodes {
+				nodes[i] = newBatchTestNode(i)
+				nodesByName[nodes[i].Name] = nodes[i]
+				if i%3 != 0 {
+					wantPorts.Insert(transitPortName(nodes[i]))
+					wantHosts.Insert(nodes[i].Name)
+				}
+			}
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer ginkgo.GinkgoRecover()
+					defer wg.Done()
+					for i := w * nodesPerWorker; i < (w+1)*nodesPerWorker; i++ {
+						node := nodes[i]
+						locked(func() error { return zch.AddRemoteZoneNode(node) }, func() error { return zic.AddRemoteZoneNode(node) })
+						if i%3 == 0 {
+							locked(func() error { return zic.DeleteNode(node) }, func() error { return zch.DeleteRemoteZoneNode(node) })
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				// Retry the nodes of failed batches, as the controller does.
+				for _, nodeName := range takeFailed() {
+					if node := nodesByName[nodeName]; wantHosts.Has(nodeName) {
+						locked(func() error { return zch.AddRemoteZoneNode(node) }, func() error { return zic.AddRemoteZoneNode(node) })
+					}
+				}
+				g.Expect(remotePortNames(nbClient)).To(gomega.Equal(wantPorts))
+				g.Expect(remoteChassisHosts(sbClient)).To(gomega.Equal(wantHosts))
+				routeNodes := remoteRouteNodes(nbClient)
+				g.Expect(routeNodes).To(gomega.HaveLen(wantHosts.Len()))
+				for nodeName := range routeNodes {
+					g.Expect(wantHosts.Has(nodeName)).To(gomega.BeTrue())
+				}
+			}, 60*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+		})
 	})
 })

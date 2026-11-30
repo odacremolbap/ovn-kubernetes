@@ -79,13 +79,22 @@ data:
 {{- if and (not $transitRemoteFlood) .Values.global.enableMulticast }}
 {{- fail "global.transitSwitchRemoteFlood=false stops multicast between nodes; it needs global.enableMulticast=false" }}
 {{- end }}
-{{- if or .Values.global.enableTracing (not $transitRemoteFlood) }}
+{{- $icBatchInterval := int (.Values.global.icRemoteNodeBatchInterval | default 0) }}
+{{- $icBatchSize := int (ternary .Values.global.icRemoteNodeBatchSize 500 (hasKey .Values.global "icRemoteNodeBatchSize")) }}
+{{- if and (gt $icBatchInterval 0) (lt $icBatchSize 1) }}
+{{- fail "global.icRemoteNodeBatchSize must be 1 or more when global.icRemoteNodeBatchInterval is set" }}
+{{- end }}
+{{- if or .Values.global.enableTracing (not $transitRemoteFlood) (gt $icBatchInterval 0) }}
     [ovnkubernetesfeature]
 {{- if .Values.global.enableTracing }}
     enable-tracing=true
 {{- end }}
 {{- if not $transitRemoteFlood }}
     transit-remote-flood=false
+{{- end }}
+{{- if gt $icBatchInterval 0 }}
+    ic-remote-node-batch-interval={{ $icBatchInterval }}
+    ic-remote-node-batch-size={{ $icBatchSize }}
 {{- end }}
 {{- end }}
 {{- if .Values.global.enableTracing }}

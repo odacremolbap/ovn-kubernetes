@@ -193,6 +193,7 @@ var (
 		AdvertisedUDNIsolationMode:      AdvertisedUDNIsolationModeStrict,
 		UDNDeletionGracePeriod:          120 * time.Second,
 		TransitRemoteFlood:              true,
+		ICRemoteNodeBatchSize:           500,
 	}
 
 	// Tracing holds OpenTelemetry tracing configuration.
@@ -685,6 +686,13 @@ type OVNKubernetesFeatureConfig struct {
 	// unknown unicast and multicast on the transit switch no longer reach other nodes.
 	// Turning it off needs OVN 26.03.3 or later, or any 26.09.
 	TransitRemoteFlood bool `gcfg:"transit-remote-flood"`
+	// ICRemoteNodeBatchInterval is how many seconds the default network controller queues the
+	// interconnect writes for remote nodes (SB chassis, transit switch port, routes) before it
+	// writes them in one SB and one NB transaction. 0 writes each remote node at once.
+	ICRemoteNodeBatchInterval int `gcfg:"ic-remote-node-batch-interval"`
+	// ICRemoteNodeBatchSize is the number of queued remote nodes that are written at once,
+	// before the interval ends. Only used when ICRemoteNodeBatchInterval is above 0.
+	ICRemoteNodeBatchSize int `gcfg:"ic-remote-node-batch-size"`
 }
 
 // Supported values for TracingConfig.PropagatedContextMode. They are defined
@@ -1690,6 +1698,20 @@ var OVNK8sFeatureFlags = []cli.Flag{
 			"on the transit switch. False needs OVN 26.03.3 or later, or any 26.09.",
 		Destination: &cliConfig.OVNKubernetesFeature.TransitRemoteFlood,
 		Value:       OVNKubernetesFeature.TransitRemoteFlood,
+	},
+	&cli.IntFlag{
+		Name: "ic-remote-node-batch-interval",
+		Usage: "Seconds the default network controller queues the interconnect writes of remote nodes " +
+			"(SB chassis, transit switch port, routes) before writing them in one SB and one NB transaction. " +
+			"0 writes each remote node at once.",
+		Destination: &cliConfig.OVNKubernetesFeature.ICRemoteNodeBatchInterval,
+		Value:       OVNKubernetesFeature.ICRemoteNodeBatchInterval,
+	},
+	&cli.IntFlag{
+		Name:        "ic-remote-node-batch-size",
+		Usage:       "Number of queued remote nodes that are written before ic-remote-node-batch-interval ends.",
+		Destination: &cliConfig.OVNKubernetesFeature.ICRemoteNodeBatchSize,
+		Value:       OVNKubernetesFeature.ICRemoteNodeBatchSize,
 	},
 }
 
@@ -2825,6 +2847,14 @@ func buildOVNKubernetesFeatureConfig(cli, file *config) error {
 	}
 	if OVNKubernetesFeature.EnableUplink && !OVNKubernetesFeature.EnableNetworkSegmentation {
 		return fmt.Errorf("the Uplink feature cannot be enabled without also enabling Network Segmentation")
+	}
+	if OVNKubernetesFeature.ICRemoteNodeBatchInterval < 0 {
+		return fmt.Errorf("invalid ic-remote-node-batch-interval %d: must be 0 or more seconds",
+			OVNKubernetesFeature.ICRemoteNodeBatchInterval)
+	}
+	if OVNKubernetesFeature.ICRemoteNodeBatchInterval > 0 && OVNKubernetesFeature.ICRemoteNodeBatchSize < 1 {
+		return fmt.Errorf("invalid ic-remote-node-batch-size %d: must be 1 or more",
+			OVNKubernetesFeature.ICRemoteNodeBatchSize)
 	}
 	return nil
 }
