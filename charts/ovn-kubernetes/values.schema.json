@@ -916,6 +916,10 @@
                 }
               }
             },
+            "readinessMaxLagSeconds": {
+              "type": "integer",
+              "description": "the ovn-northd readiness probe fails when the SB_Global copy of the options:e2e_timestamp that ovnkube-controller writes to NB_Global every 30 s trails it by more than this many seconds. While nodes join, the lag grows to two or three northd engine runs plus 30 s. A hung northd turns NotReady about this long plus 5 minutes after it stops."
+            },
             "resources": {
               "type": "object",
               "properties": {

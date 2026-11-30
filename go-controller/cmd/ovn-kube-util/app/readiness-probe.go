@@ -6,32 +6,100 @@ package app
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/urfave/cli/v2"
 
+	"k8s.io/klog/v2"
 	kexec "k8s.io/utils/exec"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
-// readinessCallTimeout is the per-call timeout, in seconds, for the appctl calls
-// to ovn-controller and ovn-northd themselves. Both answer appctl calls from their
-// main loop, so a call waits while they recompute logical flows, which takes
-// several seconds on clusters with thousands of nodes (up to 10.8 s per
-// ovn-controller loop at 5,000 nodes). The calls run one after another, so the
-// kubelet's timeoutSeconds for these probes must cover their sum.
-const readinessCallTimeout = 12
+const (
+	// readinessCallTimeout is the per-call timeout, in seconds, for the appctl
+	// calls to ovn-controller itself. It answers appctl calls from its main loop,
+	// so a call waits while it recomputes logical flows, which takes several
+	// seconds on clusters with thousands of nodes (up to 10.8 s per loop at 5000
+	// nodes). The calls run one after another, so the kubelet's timeoutSeconds
+	// for this probe must cover their sum.
+	readinessCallTimeout = 12
+
+	// northdStatusTimeout is the timeout, in seconds, of the one appctl call to
+	// ovn-northd. northd answers only between engine runs, and back-to-back runs
+	// took 15-57 s each at 7003 nodes, so no practical timeout waits one out.
+	// A timeout counts as busy, and the e2e_timestamp lag decides instead.
+	northdStatusTimeout = 3
+
+	// northdDBReadTimeout is the timeout, in seconds, of each e2e_timestamp read
+	// from the node's own NB and SB ovsdb-servers. With the status call the
+	// northd probe takes at most 3 + 5 + 5 = 13 s.
+	northdDBReadTimeout = 5
+
+	// defaultNorthdMaxLagSeconds is how many seconds the southbound copy of
+	// e2e_timestamp may trail the northbound value. The lag reaches about two
+	// engine runs plus the 30 s write interval, plus one backoff wait of at most
+	// one run, and a run is projected at 21-116 s at 10003 nodes, so the worst
+	// lag is about 380 s. A hung northd turns NotReady after this lag plus
+	// failureThreshold x periodSeconds.
+	defaultNorthdMaxLagSeconds = 600
+
+	northdMaxLagFlag = "northd-max-lag-seconds"
+
+	// e2eTimestampOption is the key that ovnkube-controller sets to the Unix time
+	// in NB_Global options every 30 s. northd copies NB_Global options into
+	// SB_Global options when it runs.
+	e2eTimestampOption = "options:e2e_timestamp"
+
+	defaultProcRoot = "/proc"
+)
 
 type readinessFunc func(string) error
 
-var callbacks = map[string]readinessFunc{
-	"ovn-controller": ovnControllerReadiness,
-	"ovnnb-db":       ovnNBDBReadiness,
-	"ovnsb-db":       ovnSBDBReadiness,
-	"ovn-northd":     ovnNorthdReadiness,
-	"ovs-daemons":    ovsDaemonsReadiness,
-	"ovnkube-node":   ovnNodeReadiness,
+// readinessCallbacks maps each --target to its check.
+func readinessCallbacks(northdMaxLag time.Duration) map[string]readinessFunc {
+	northd := &northdProbe{
+		pidFile:  filepath.Join(config.OvnNorth.RunDir, "ovn-northd.pid"),
+		procRoot: defaultProcRoot,
+		maxLag:   northdMaxLag,
+	}
+	return map[string]readinessFunc{
+		"ovn-controller": ovnControllerReadiness,
+		"ovnnb-db":       ovnNBDBReadiness,
+		"ovnsb-db":       ovnSBDBReadiness,
+		"ovn-northd":     northd.check,
+		"ovs-daemons":    ovsDaemonsReadiness,
+		"ovnkube-node":   ovnNodeReadiness,
+	}
+}
+
+// checkProcessRunning fails when the daemon's pid file is missing or names a
+// process that has exited or is stopped. An appctl call alone cannot tell a
+// stopped daemon from a busy one: the call times out in both cases.
+func checkProcessRunning(name, pidFile, procRoot string) error {
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return fmt.Errorf("%s is not running: %v", name, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return fmt.Errorf("invalid pid file %s: %v", pidFile, err)
+	}
+	stat, err := util.ReadProcStat(procRoot, pid)
+	if err != nil {
+		return fmt.Errorf("%s (pid %d) is not running: %v", name, pid, err)
+	}
+	if stat.Gone() {
+		return fmt.Errorf("%s (pid %d) has exited, process state %s", name, pid, stat.State)
+	}
+	if stat.Stopped() {
+		return fmt.Errorf("%s (pid %d) is stopped, process state %s", name, pid, stat.State)
+	}
+	return nil
 }
 
 func ovnControllerReadiness(target string) error {
@@ -119,32 +187,133 @@ func ovnSBDBReadiness(target string) error {
 	return fmt.Errorf("%s is not setup for passive connection: %v", target, output)
 }
 
-func ovnNorthdReadiness(target string) error {
-	stdout, _, err := util.RunOVNAppctlWithTimeout(readinessCallTimeout, "-t", target, "status")
-	if err != nil {
-		return fmt.Errorf("failed to get status from %s: (%v)", target, err)
-	} else if strings.HasPrefix(stdout, "Status") {
-		output := strings.Split(stdout, ":")
-		status := strings.TrimSpace(output[1])
-		if status != "active" && status != "paused" && status != "standby" {
-			return fmt.Errorf("%s status is not active or passive or standby", target)
+// northdProbe checks that ovn-northd runs and keeps up with the northbound
+// database.
+type northdProbe struct {
+	// pidFile is ovn-northd's pid file. The probe runs in northd's container,
+	// so the pid is valid in the probe's PID namespace.
+	pidFile string
+	// procRoot is /proc except in tests.
+	procRoot string
+	// maxLag is how far the southbound e2e_timestamp may trail the northbound one.
+	maxLag time.Duration
+}
+
+// check fails when ovn-northd is not running, reports a status other than
+// active, standby or paused, or, unless paused, trails the northbound database
+// by more than maxLag.
+//
+// northd answers appctl only between engine runs, and each node join forces a
+// full run on every node. So the status call is short and a timeout counts as
+// busy. Progress is read from the databases instead: ovnkube-controller writes
+// the time to NB_Global options:e2e_timestamp every 30 s, and northd copies
+// NB_Global options to SB_Global when it runs, so NB minus SB is how far
+// northd trails. Writing the key does not force a full northd run.
+func (p *northdProbe) check(target string) error {
+	if err := checkProcessRunning(target, p.pidFile, p.procRoot); err != nil {
+		return err
+	}
+	stdout, stderr, err := util.RunOVNAppctlWithTimeout(northdStatusTimeout, "-t", target, "status")
+	switch {
+	case util.IsCommandTimeout(err):
+		// Only an active northd runs its engine, so the lag check applies.
+		klog.Infof("%s is busy: status did not answer within %d s", target, northdStatusTimeout)
+	case err != nil:
+		return fmt.Errorf("failed to get status from %s: %v, stderr: %q", target, err, stderr)
+	default:
+		status, parseErr := parseNorthdStatus(stdout)
+		if parseErr != nil {
+			return fmt.Errorf("%s: %v", target, parseErr)
 		}
-	} else {
-		return fmt.Errorf("failed to get status from %s", target)
+		// A paused northd does not copy NB to SB, so a lag is expected. A
+		// standby one does not either, but the chart runs one northd per node
+		// against that node's databases, so standby means northd has lost or
+		// never took the SB lock, for example because it lost its SB session.
+		// The lag check fails it once that lasts longer than maxLag.
+		if status == "paused" {
+			return nil
+		}
 	}
-	nbConnectionStatus, _, err := util.RunOVNAppctlWithTimeout(readinessCallTimeout, "-t", target, "nb-connection-status")
-	if err != nil {
-		return fmt.Errorf("failed to get nb-connection-status from %s: (%v)", target, err)
-	} else if nbConnectionStatus != "connected" {
-		return fmt.Errorf("%s nb-connection-status is %s", target, nbConnectionStatus)
+	return p.checkLag(target)
+}
+
+// parseNorthdStatus returns active, standby or paused from the reply to
+// ovn-appctl status, "Status: <state>".
+func parseNorthdStatus(stdout string) (string, error) {
+	for _, line := range strings.Split(stdout, "\n") {
+		value, found := strings.CutPrefix(line, "Status:")
+		if !found {
+			continue
+		}
+		status := strings.TrimSpace(value)
+		switch status {
+		case "active", "standby", "paused":
+			return status, nil
+		}
+		return "", fmt.Errorf("status is %q, not active, standby or paused", status)
 	}
-	sbConnectionStatus, _, err := util.RunOVNAppctlWithTimeout(readinessCallTimeout, "-t", target, "sb-connection-status")
+	return "", fmt.Errorf("unexpected reply to status: %q", stdout)
+}
+
+// checkLag fails when the SB_Global copy of e2e_timestamp trails the NB_Global
+// value by more than maxLag. NB is read first, so a later SB read can only make
+// the lag look smaller, never larger.
+//
+// A missing NB key passes: a new node has none until ovnkube-controller's first
+// write, 30 s after it starts. A missing SB key while NB has one fails, because
+// northd has not finished a run since that write. On a new node that write
+// comes before ovnkube-controller loads the cluster into the NB database, so
+// northd's next run is short; a pod that already passed needs failureThreshold
+// failures in a row to turn NotReady. A read that times out passes: each
+// database has its own readiness probe, and a slow database should not also
+// fail northd.
+func (p *northdProbe) checkLag(target string) error {
+	nbStamp, found, err := readE2ETimestamp(util.RunOVNNbctlNoRetry, "NB_Global")
+	if util.IsCommandTimeout(err) {
+		klog.Infof("Skipping the %s lag check: the NB database did not answer within %d s", target, northdDBReadTimeout)
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("failed to get sb-connection-status from %s: (%v)", target, err)
-	} else if sbConnectionStatus != "connected" {
-		return fmt.Errorf("%s sb-connection-status is %s", target, sbConnectionStatus)
+		return err
+	}
+	if !found {
+		return nil
+	}
+	sbStamp, found, err := readE2ETimestamp(util.RunOVNSbctlNoRetry, "SB_Global")
+	if util.IsCommandTimeout(err) {
+		klog.Infof("Skipping the %s lag check: the SB database did not answer within %d s", target, northdDBReadTimeout)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%s has not copied NB_Global %s %d to SB_Global yet", target, e2eTimestampOption, nbStamp)
+	}
+	lag := time.Duration(nbStamp-sbStamp) * time.Second
+	if lag > p.maxLag {
+		return fmt.Errorf("%s trails the NB database by %s, more than %s: NB_Global %s is %d, SB_Global has %d",
+			target, lag, p.maxLag, e2eTimestampOption, nbStamp, sbStamp)
 	}
 	return nil
+}
+
+// readE2ETimestamp reads e2e_timestamp from the options of the only row of
+// table with run, which is RunOVNNbctlNoRetry or RunOVNSbctlNoRetry. found is
+// false when the row or the key does not exist.
+func readE2ETimestamp(run func(int, ...string) (string, string, error), table string) (stamp int64, found bool, err error) {
+	stdout, stderr, err := run(northdDBReadTimeout, "--if-exists", "get", table, ".", e2eTimestampOption)
+	if err != nil {
+		return 0, false, fmt.Errorf("failed to read %s %s: %w, stderr: %q", table, e2eTimestampOption, err, stderr)
+	}
+	if stdout == "" {
+		return 0, false, nil
+	}
+	stamp, err = strconv.ParseInt(stdout, 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s %s %q: %v", table, e2eTimestampOption, stdout, err)
+	}
+	return stamp, true, nil
 }
 
 func ovsDaemonsReadiness(_ string) error {
@@ -180,13 +349,23 @@ var ReadinessProbeCommand = cli.Command{
 			Aliases: []string{"t"},
 			Usage:   "target daemon to check for readiness",
 		},
+		&cli.IntFlag{
+			Name: northdMaxLagFlag,
+			Usage: "ovn-northd only: fail when the SB_Global copy of options:e2e_timestamp trails " +
+				"the NB_Global value by more than this many seconds",
+			Value: defaultNorthdMaxLagSeconds,
+		},
 	},
 	Action: func(ctx *cli.Context) error {
 		target := ctx.String("target")
+		maxLag := ctx.Int(northdMaxLagFlag)
+		if maxLag < 1 {
+			return fmt.Errorf("--%s must be at least 1, got %d", northdMaxLagFlag, maxLag)
+		}
 		if err := util.SetExec(kexec.New()); err != nil {
 			return err
 		}
-		if cbfunc, ok := callbacks[target]; ok {
+		if cbfunc, ok := readinessCallbacks(time.Duration(maxLag) * time.Second)[target]; ok {
 			return cbfunc(target)
 		}
 		return fmt.Errorf("incorrect target specified")

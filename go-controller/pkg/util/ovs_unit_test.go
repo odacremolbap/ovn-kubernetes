@@ -5,9 +5,11 @@ package util
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -1043,6 +1045,32 @@ func TestRunOVNAppctlWithTimeout(t *testing.T) {
 	}
 }
 
+// TestIsCommandTimeout checks that only a utility killed by SIGALRM, which is
+// how OVS and OVN utilities enforce --timeout, counts as a timeout.
+func TestIsCommandTimeout(t *testing.T) {
+	shell := func(script string) error {
+		return kexec.New().Command("sh", "-c", script).Run()
+	}
+	tests := []struct {
+		desc string
+		err  error
+		want bool
+	}{
+		{desc: "SIGALRM through k8s.io/utils/exec", err: shell("kill -ALRM $$"), want: true},
+		{desc: "SIGALRM through os/exec", err: exec.Command("sh", "-c", "kill -ALRM $$").Run(), want: true},
+		{desc: "wrapped SIGALRM", err: fmt.Errorf("ovn-nbctl failed: %w", shell("kill -ALRM $$")), want: true},
+		{desc: "SIGTERM", err: shell("kill -TERM $$")},
+		{desc: "exit status 1", err: shell("exit 1")},
+		{desc: "the same text without a process", err: errors.New("signal: alarm clock")},
+		{desc: "no error"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsCommandTimeout(tc.err), "error: %v", tc.err)
+		})
+	}
+}
+
 func TestRunOVNNbctlWithTimeout(t *testing.T) {
 	mockKexecIface := new(mock_k8s_io_utils_exec.Interface)
 	mockExecRunner := new(mocks.ExecRunner)
@@ -1217,6 +1245,55 @@ func TestRunOVNSbctl(t *testing.T) {
 			}
 			mockExecRunner.AssertExpectations(t)
 			mockKexecIface.AssertExpectations(t)
+		})
+	}
+}
+
+// useFakeExec runs the OVS and OVN helpers through a FakeExec for the rest of
+// the test. Other tests in this package replace RunCmdExecRunner with a mock,
+// so it installs the real runner and restores both when the test ends.
+func useFakeExec(t *testing.T, cmds []*ovntest.ExpectedCmd) *ovntest.FakeExec {
+	t.Helper()
+	savedRunner, savedExecRunner := runner, RunCmdExecRunner
+	t.Cleanup(func() { runner, RunCmdExecRunner = savedRunner, savedExecRunner })
+	RunCmdExecRunner = &defaultExecRunner{}
+	fexec := ovntest.NewFakeExec()
+	fexec.AddFakeCmds(cmds)
+	require.NoError(t, SetExec(fexec))
+	return fexec
+}
+
+// TestRunOVNNbctlAndSbctlNoRetry checks that the NoRetry helpers run the
+// command once with the given timeout, trim the quotes from its output, and
+// return a refused connection at once instead of retrying it.
+func TestRunOVNNbctlAndSbctlNoRetry(t *testing.T) {
+	tests := []struct {
+		desc string
+		run  func(int, ...string) (string, string, error)
+		cmd  string
+	}{
+		{desc: "ovn-nbctl", run: RunOVNNbctlNoRetry, cmd: "ovn-nbctl --timeout=5 --if-exists get NB_Global . options:e2e_timestamp"},
+		{desc: "ovn-sbctl", run: RunOVNSbctlNoRetry, cmd: "ovn-sbctl --timeout=5 --if-exists get SB_Global . options:e2e_timestamp"},
+	}
+	for _, tc := range tests {
+		args := strings.Fields(tc.cmd)[2:]
+		t.Run(tc.desc+" output", func(t *testing.T) {
+			fexec := useFakeExec(t, []*ovntest.ExpectedCmd{{Cmd: tc.cmd, Output: "\"1764500000\"\n"}})
+			stdout, _, err := tc.run(5, args...)
+			require.NoError(t, err)
+			assert.Equal(t, "1764500000", stdout)
+			assert.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+		})
+		t.Run(tc.desc+" connection refused", func(t *testing.T) {
+			fexec := useFakeExec(t, []*ovntest.ExpectedCmd{{
+				Cmd:    tc.cmd,
+				Err:    fmt.Errorf("exit status 1"),
+				Stderr: "database connection failed (Connection refused)",
+			}})
+			_, stderr, err := tc.run(5, args...)
+			require.Error(t, err)
+			assert.Contains(t, stderr, "Connection refused")
+			assert.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
 		})
 	}
 }

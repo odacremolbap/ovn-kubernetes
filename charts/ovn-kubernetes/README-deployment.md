@@ -1505,6 +1505,15 @@ null
 			<td></td>
 		</tr>
 		<tr>
+			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZoneNorthd.readinessMaxLagSeconds</td>
+			<td>int</td>
+			<td><pre lang="json">
+600
+</pre>
+</td>
+			<td>the ovn-northd readiness probe fails when the SB_Global copy of the options:e2e_timestamp that ovnkube-controller writes to NB_Global every 30 s trails it by more than this many seconds. While nodes join, the lag grows to two or three northd engine runs plus 30 s. A hung northd turns NotReady about this long plus 5 minutes after it stops.</td>
+		</tr>
+		<tr>
 			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZoneNorthd.resources</td>
 			<td>object</td>
 			<td><pre lang="json">

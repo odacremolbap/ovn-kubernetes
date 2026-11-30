@@ -6,6 +6,7 @@ package util
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/spf13/afero"
@@ -450,6 +452,18 @@ func RunOVNAppctlWithTimeout(timeout int, args ...string) (string, string, error
 	return strings.Trim(strings.TrimSpace(stdout.String()), "\""), stderr.String(), err
 }
 
+// IsCommandTimeout reports whether err comes from an OVS or OVN utility that ran
+// out of the time it was given with --timeout. The utilities enforce the timeout
+// with an alarm and die of SIGALRM, so the error reads "signal: alarm clock".
+func IsCommandTimeout(err error) bool {
+	var exitErr interface{ Sys() any }
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled() && status.Signal() == syscall.SIGALRM
+}
+
 // Run the ovn-ctl command and retry if "Connection refused"
 // poll waitng for service to become available
 // FIXME: Remove when https://github.com/ovn-kubernetes/libovsdb/issues/235 is fixed
@@ -521,6 +535,25 @@ func RunOVNSbctlWithTimeout(timeout int, args ...string) (string, string,
 	cmdArgs := []string{fmt.Sprintf("--timeout=%d", timeout)}
 	cmdArgs = append(cmdArgs, args...)
 	stdout, stderr, err := runOVNretry(runner.sbctlPath, nil, nil, cmdArgs...)
+	return strings.Trim(strings.TrimSpace(stdout.String()), "\""), stderr.String(), err
+}
+
+// RunOVNNbctlNoRetry runs ovn-nbctl once with the given timeout. Unlike
+// RunOVNNbctlWithTimeout it does not retry while the database refuses
+// connections, which can go on for ovnCmdRetryCount x ovnCmdRetryInterval
+// (400 s), so a readiness probe can use it and still answer within the
+// kubelet's timeout.
+func RunOVNNbctlNoRetry(timeout int, args ...string) (string, string, error) {
+	cmdArgs, envVars := getNbctlArgsAndEnv(timeout, args...)
+	stdout, stderr, err := runWithEnvVars(runner.nbctlPath, envVars, cmdArgs...)
+	return strings.Trim(strings.TrimSpace(stdout.String()), "\""), stderr.String(), err
+}
+
+// RunOVNSbctlNoRetry is RunOVNNbctlNoRetry for ovn-sbctl.
+func RunOVNSbctlNoRetry(timeout int, args ...string) (string, string, error) {
+	cmdArgs := []string{fmt.Sprintf("--timeout=%d", timeout)}
+	cmdArgs = append(cmdArgs, args...)
+	stdout, stderr, err := run(runner.sbctlPath, cmdArgs...)
 	return strings.Trim(strings.TrimSpace(stdout.String()), "\""), stderr.String(), err
 }
 
