@@ -416,7 +416,8 @@ func (oc *DefaultNetworkController) waitForInitialNodeSync() error {
 		return nil
 	}
 	switchName := oc.GetNetworkScopedSwitchName(node.Name)
-	if err := wait.PollUntilContextTimeout(context.Background(), 30*time.Millisecond, 30*time.Second, true, func(_ context.Context) (bool, error) {
+	start := time.Now()
+	if err := wait.PollUntilContextTimeout(context.Background(), 30*time.Millisecond, types.NodeStartupTimeout, true, func(_ context.Context) (bool, error) {
 		if oc.hasLocalNodeSwitchState(node) {
 			return true, nil
 		}
@@ -427,9 +428,10 @@ func (oc *DefaultNetworkController) waitForInitialNodeSync() error {
 		}
 		return false, nil
 	}); err != nil {
-		return fmt.Errorf("failed waiting for local node %s logical switch %s for network %s: %w",
-			node.Name, switchName, oc.GetNetworkName(), err)
+		return fmt.Errorf("failed after %v waiting for local node %s logical switch %s for network %s: %w",
+			time.Since(start), node.Name, switchName, oc.GetNetworkName(), err)
 	}
+	klog.Infof("Local node %s logical switch wait for network %s took %v", node.Name, oc.GetNetworkName(), time.Since(start))
 	return nil
 }
 

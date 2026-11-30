@@ -401,13 +401,26 @@ const (
 	// clusters with thousands of nodes that took longer than 120 s. Each timed
 	// initial cache wait gets this long on its own, and WatchFactory.Start runs
 	// them one after another, so it does not bound the whole start. It leaves room
-	// for the slow pod list inside the ovnkube-node startup probe's 30 minute
+	// for the slow pod list inside the ovnkube-node startup probe's 70 minute
 	// default budget.
 	NodeInformerSyncTimeout = 15 * time.Minute
 
+	// NodeStartupTimeout bounds each wait that ends the process when it runs out
+	// while a node starts. In ovnkube-node: the node subnet annotation, gateway
+	// readiness in Init (initGatewayPreStart) and, with a non-default encap port,
+	// the chassis Encap row. In ovnkube-controller: the local node switch and
+	// the services controller's initial handler syncs. They wait on
+	// cluster-manager, the local ovnkube-controller and ovn-controller, which all
+	// slow down as the cluster grows. The ovnkube-node waits run one after another
+	// before the CNI server starts, so the ovnkube-node startup probe budget must
+	// cover their sum.
+	NodeStartupTimeout = 15 * time.Minute
+
 	// HandlerSyncTimeout is used when waiting for initial object handler sync.
 	// (i.e. all the ADD events should be processed for the existing objects by the event handler)
-	HandlerSyncTimeout = 300 * time.Second
+	// Only the services controller reads it. It runs in ovnkube-controller, which
+	// never shares a process with cluster-manager, so it always gets the node budget.
+	HandlerSyncTimeout = NodeStartupTimeout
 
 	// GRMACBindingAgeThreshold is the lifetime in seconds of each MAC binding
 	// entry for the gateway routers. After this time, the entry is removed and

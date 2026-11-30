@@ -20,11 +20,15 @@ ovnkubeSingleNodeZone:
   # (CNI config present, CNI server socket answering) and holds off the liveness and
   # readiness probes until it passes, so a start that is slow because the API servers
   # are overloaded is not killed. The start-up budget is periodSeconds x
-  # failureThreshold, 30 minutes by default.
+  # failureThreshold, 70 minutes by default. Before the CNI server starts, ovnkube-node
+  # syncs its informer caches (up to 15 minutes each), waits up to 15 minutes each for
+  # its subnet and its gateway, one after another, and then loads every remote node.
+  # The default leaves 40 minutes beyond the subnet and gateway waits for the cache
+  # syncs and the node load.
   startupProbe:
     periodSeconds: 10
     timeoutSeconds: 5
-    failureThreshold: 180
+    failureThreshold: 420
 
 ovnkubeSingleNodeZoneNbdb:
   logging:

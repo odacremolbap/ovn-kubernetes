@@ -653,7 +653,7 @@ spec:
             command:
             - /bin/bash
             - /root/ovnkube-node-liveness-check.sh
-          failureThreshold: {{ $startupProbe.failureThreshold | default 180 }}
+          failureThreshold: {{ $startupProbe.failureThreshold | default 420 }}
           periodSeconds: {{ $startupProbe.periodSeconds | default 10 }}
           successThreshold: 1
           timeoutSeconds: {{ $startupProbe.timeoutSeconds | default 5 }}

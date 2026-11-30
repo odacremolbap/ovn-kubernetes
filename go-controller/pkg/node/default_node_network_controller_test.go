@@ -11,11 +11,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
 	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/mock"
 	"github.com/urfave/cli/v2"
 	"github.com/vishvananda/netlink"
@@ -36,10 +38,12 @@ import (
 	nodenft "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/nftables"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/routemanager"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
+	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 	netlink_mocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/mocks/github.com/vishvananda/netlink"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	util "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilMocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -2525,3 +2529,98 @@ var _ = Describe("Node object deletion", func() {
 		Eventually(exited).WithTimeout(2 * time.Second).Should(Receive(Equal(nodeName)))
 	})
 })
+
+func TestIsOVNControllerReady(t *testing.T) {
+	const (
+		statusCmd = "ovn-appctl -t /var/run/ovn/ovn-controller.1234.ctl --timeout=12 connection-status"
+		flowsCmd  = "ovs-ofctl dump-aggregate br-int"
+	)
+	connected := ovntest.ExpectedCmd{Cmd: statusCmd, Output: "connected"}
+	tests := []struct {
+		name      string
+		noPidFile bool
+		cmds      []ovntest.ExpectedCmd
+		withBrInt bool
+		wantReady bool
+	}{
+		{
+			name:      "a missing ovn-controller pid file means not ready yet",
+			noPidFile: true,
+		},
+		{
+			name: "a failed or timed out connection-status call means not ready yet",
+			cmds: []ovntest.ExpectedCmd{{Cmd: statusCmd, Stderr: "timed out", Err: fmt.Errorf("exit status 1")}},
+		},
+		{
+			name: "a disconnected ovn-controller is not ready",
+			cmds: []ovntest.ExpectedCmd{{Cmd: statusCmd, Output: "not connected"}},
+		},
+		{
+			name: "a connected ovn-controller without br-int is not ready",
+			cmds: []ovntest.ExpectedCmd{connected},
+		},
+		{
+			name:      "a connected ovn-controller with no flows on br-int is not ready",
+			cmds:      []ovntest.ExpectedCmd{connected, {Cmd: flowsCmd, Output: "NXST_AGGREGATE reply (xid=0x4): packet_count=0 byte_count=0 flow_count=0"}},
+			withBrInt: true,
+		},
+		{
+			name:      "a connected ovn-controller with flows on br-int is ready",
+			cmds:      []ovntest.ExpectedCmd{connected, {Cmd: flowsCmd, Output: "NXST_AGGREGATE reply (xid=0x4): packet_count=0 byte_count=0 flow_count=42"}},
+			withBrInt: true,
+			wantReady: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := config.PrepareTestConfig(); err != nil {
+				t.Fatalf("failed to prepare test config: %v", err)
+			}
+			origAppFs := util.AppFs
+			util.AppFs = afero.NewMemMapFs()
+			t.Cleanup(func() {
+				util.AppFs = origAppFs
+				util.ResetRunner()
+				_ = config.PrepareTestConfig()
+			})
+			if !tc.noPidFile {
+				if err := afero.WriteFile(util.AppFs, "/var/run/ovn/ovn-controller.pid", []byte("1234"), 0o644); err != nil {
+					t.Fatalf("failed to write the fake ovn-controller pid file: %v", err)
+				}
+			}
+			fexec := ovntest.NewFakeExec()
+			for _, cmd := range tc.cmds {
+				// AddFakeCmd modifies the command it is given, so pass a copy.
+				fexec.AddFakeCmd(&cmd)
+			}
+			if err := util.SetExec(fexec); err != nil {
+				t.Fatalf("failed to set fake exec: %v", err)
+			}
+
+			ovsData := []libovsdbtest.TestData{&vswitchd.OpenvSwitch{UUID: "root-ovs"}}
+			if tc.withBrInt {
+				// Bridge is not a root table, so it must be referenced to exist.
+				ovsData = []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"br-int-uuid"}},
+					&vswitchd.Bridge{UUID: "br-int-uuid", Name: "br-int"},
+				}
+			}
+			ovsClient, cleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{OVSData: ovsData})
+			if err != nil {
+				t.Fatalf("failed to start the OVS test harness: %v", err)
+			}
+			t.Cleanup(cleanup.Cleanup)
+
+			ready, err := isOVNControllerReady(ovsClient)
+			if err != nil {
+				t.Fatalf("expected no error, so that the startup wait keeps polling, got %v", err)
+			}
+			if ready != tc.wantReady {
+				t.Fatalf("expected ready=%v, got %v", tc.wantReady, ready)
+			}
+			if !fexec.CalledMatchesExpected() {
+				t.Fatalf("%s", fexec.ErrorDesc())
+			}
+		})
+	}
+}

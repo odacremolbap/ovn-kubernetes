@@ -577,18 +577,20 @@ func setEncapPort(ctx context.Context) error {
 		return err
 	}
 	var uuid string
-	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 300*time.Second, true,
+	start := time.Now()
+	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, types.NodeStartupTimeout, true,
 		func(_ context.Context) (bool, error) {
 			uuid, _, err = util.RunOVNSbctl("--data=bare", "--no-heading", "--columns=_uuid", "find", "Encap",
 				fmt.Sprintf("chassis_name=%s", systemID))
 			return len(uuid) != 0, err
 		})
 	if err != nil {
-		return err
+		return fmt.Errorf("failed after %v waiting for the encap row of chassis %s: %w", time.Since(start), systemID, err)
 	}
 	if len(uuid) == 0 {
 		return fmt.Errorf("unable to find encap uuid to set geneve port for chassis %s", systemID)
 	}
+	klog.Infof("Encap row wait for chassis %s took %v", systemID, time.Since(start))
 	_, stderr, errSet := util.RunOVNSbctl("set", "encap", uuid,
 		fmt.Sprintf("options:dst_port=%d", config.Default.EncapPort),
 	)
@@ -598,11 +600,22 @@ func setEncapPort(ctx context.Context) error {
 	return nil
 }
 
+// ovnControllerStatusTimeout bounds each connection-status call, in seconds.
+// ovn-controller answers it only between engine runs, and recomputes on large
+// clusters have blocked it for over 11 s, so this matches the per-call budget of
+// the ovn-controller readiness probe.
+const ovnControllerStatusTimeout = 12
+
+// isOVNControllerReady is polled by the gateway pre-start wait. A failed
+// connection-status call, such as a timeout during a long recompute or a pid file
+// that ovn-controller has not written yet, only means "not ready yet": an error
+// here would end the poll at once and exit the process.
 func isOVNControllerReady(ovsClient client.Client) (bool, error) {
 	// check node's connection status
-	ret, _, err := util.RunOVNControllerAppCtl("connection-status")
+	ret, stderr, err := util.RunOVNControllerAppCtlWithTimeout(ovnControllerStatusTimeout, "connection-status")
 	if err != nil {
-		return false, fmt.Errorf("could not get connection status: %w", err)
+		klog.Infof("Waiting for ovn-controller: could not get connection status: %v (%s)", err, stderr)
+		return false, nil
 	}
 	klog.Infof("Node connection status = %s", ret)
 	if ret != "connected" {
@@ -875,8 +888,9 @@ func (nc *DefaultNodeNetworkController) Init(ctx context.Context) error {
 		}
 	}
 
-	// First wait for the node logical switch to be created by ovnkube-controller, timeout is 300s.
-	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 300*time.Second, true, func(_ context.Context) (bool, error) {
+	// First wait for cluster-manager to allocate the node subnet.
+	subnetWaitStart := time.Now()
+	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, types.NodeStartupTimeout, true, func(_ context.Context) (bool, error) {
 		if node, err = nc.watchFactory.GetNode(nc.name); err != nil {
 			klog.Infof("Waiting to retrieve node %s: %v", nc.name, err)
 			return false, nil
@@ -889,9 +903,10 @@ func (nc *DefaultNodeNetworkController) Init(ctx context.Context) error {
 		return true, nil
 	})
 	if err != nil {
-		return fmt.Errorf("timed out waiting for node's: %q logical switch: %v", nc.name, err)
+		return fmt.Errorf("timed out after %v waiting for node's: %q logical switch: %v", time.Since(subnetWaitStart), nc.name, err)
 	}
-	klog.Infof("Node %s ready for ovn initialization with subnet %s", nc.name, util.JoinIPNets(subnets, ","))
+	klog.Infof("Node %s ready for ovn initialization with subnet %s; the subnet wait took %v",
+		nc.name, util.JoinIPNets(subnets, ","), time.Since(subnetWaitStart))
 
 	// Create CNI Server
 	if config.IsModeDPUHost() || config.IsModeFull() {
@@ -1011,7 +1026,7 @@ func (nc *DefaultNodeNetworkController) Start(ctx context.Context) (err error) {
 	klog.Infof("Waiting for gateway and management port readiness...")
 	start := time.Now()
 	if err := waiter.Wait(); err != nil {
-		return err
+		return fmt.Errorf("gateway start wait failed after %v: %w", time.Since(start), err)
 	}
 	// Set masquerade IP reconciliation callback for all modes except DPU.
 	// DPU mode does not configure masquerade resources.
@@ -1033,7 +1048,7 @@ func (nc *DefaultNodeNetworkController) Start(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to start gateway: %w", err)
 	}
-	klog.Infof("Gateway and management port readiness took %v", time.Since(start))
+	klog.Infof("Gateway and management port readiness took %v (gateway start)", time.Since(start))
 
 	// Note(adrianc): DPU deployments are expected to support the new shared gateway changes, upgrade flow
 	// is not needed. Future upgrade flows will need to take DPUs into account.

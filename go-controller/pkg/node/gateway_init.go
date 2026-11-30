@@ -339,9 +339,9 @@ func (nc *DefaultNodeNetworkController) initGatewayPreStart(
 	// Wait for management port and gateway resources to be created by the master
 	start := time.Now()
 	if err := waiter.Wait(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("gateway pre-start wait failed after %v: %w", time.Since(start), err)
 	}
-	klog.Infof("Gateway and management port readiness took %v", time.Since(start))
+	klog.Infof("Gateway and management port readiness took %v (gateway pre-start)", time.Since(start))
 
 	return gw, nil
 }

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 type startupWaiter struct {
@@ -35,7 +37,7 @@ func newStartupWaiterWithTimeout(timeout time.Duration) *startupWaiter {
 }
 
 func newStartupWaiter() *startupWaiter {
-	return newStartupWaiterWithTimeout(300 * time.Second)
+	return newStartupWaiterWithTimeout(types.NodeStartupTimeout)
 }
 
 func (w *startupWaiter) AddWait(waitFn waitFunc, postFn postWaitFunc) {
