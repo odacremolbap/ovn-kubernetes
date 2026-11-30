@@ -1478,6 +1478,15 @@ null
 			<td></td>
 		</tr>
 		<tr>
+			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZoneNbdb.northdBackoffIntervalMs</td>
+			<td>int</td>
+			<td><pre lang="json">
+0
+</pre>
+</td>
+			<td>northd backoff cap in milliseconds, which nb-ovsdb writes to NB_Global options:northd-backoff-interval-ms when it starts. After each run northd waits min(last run, cap) before the next one, so while it recomputes back to back its CPU share falls from 100% to no lower than 50%, reached once the cap is at least the run time. The wait also delays every NB change on this node, new local pod ports included, by up to that long. CNI ADD waits for the port and gives up after 2 minutes, so while northd recomputes back to back, two run times plus min(run time, cap) plus an ovn-controller recompute should stay under 120 s; past that the kubelet retries the pod sandbox. 0 runs northd again at once; OVN recommends under 500. An integer (--set, not --set-string). Changing it rolls every ovnkube-node pod.</td>
+		</tr>
+		<tr>
 			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZoneNbdb.resources</td>
 			<td>object</td>
 			<td><pre lang="json">
@@ -1714,6 +1723,15 @@ false
 </pre>
 </td>
 			<td></td>
+		</tr>
+		<tr>
+			<td>ovnkube-single-node-zone-dpu.ovnkubeSingleNodeZoneNbdb.northdBackoffIntervalMs</td>
+			<td>int</td>
+			<td><pre lang="json">
+0
+</pre>
+</td>
+			<td>northd backoff cap in milliseconds, which nb-ovsdb writes to NB_Global options:northd-backoff-interval-ms when it starts. After each run northd waits min(last run, cap) before the next one, so while it recomputes back to back its CPU share falls from 100% to no lower than 50%, reached once the cap is at least the run time. The wait also delays every NB change on this DPU, new local pod ports included, by up to that long. 0 runs northd again at once; OVN recommends under 500. An integer (--set, not --set-string). Changing it rolls every ovnkube-node-dpu pod.</td>
 		</tr>
 		<tr>
 			<td>ovnkube-single-node-zone-dpu.ovnkubeSingleNodeZoneNorthd.logging.level</td>

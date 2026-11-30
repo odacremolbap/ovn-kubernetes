@@ -140,8 +140,15 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.hostIP
+        {{- /* northd reads the cap as an unsigned int and takes any value outside
+        0-4294967295 as 0, so reject it rather than run without the backoff that
+        was asked for. */}}
+        {{- $northdBackoffMs := .Values.ovnkubeSingleNodeZoneNbdb.northdBackoffIntervalMs | default 0 | int64 }}
+        {{- if or (lt $northdBackoffMs 0) (gt $northdBackoffMs 4294967295) }}
+        {{- fail "ovnkubeSingleNodeZoneNbdb.northdBackoffIntervalMs must be between 0 and 4294967295" }}
+        {{- end }}
         - name: OVN_NORTHD_BACKOFF_INTERVAL
-          value: "0"
+          value: {{ $northdBackoffMs | quote }}
         - name: ENABLE_IPSEC
           value: "false"
         - name: K8S_NODE

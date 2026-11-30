@@ -107,7 +107,7 @@ fi
 # OVN_METRICS_BIND_PORT - port for the OVN metrics server to serve on (default 9410)
 # OVN_METRICS_EXPORTER_PORT - ovs-metrics exporter port (default 9310)
 # OVN_KUBERNETES_CONNTRACK_ZONE - Conntrack zone number used for openflow rules (default 64000)
-# OVN_NORTHD_BACKOFF_INTERVAL - ovn northd backoff interval in ms (default 300)
+# OVN_NORTHD_BACKOFF_INTERVAL - ovn northd backoff interval in ms (default 0, no backoff)
 # OVN_ENABLE_SVC_TEMPLATE_SUPPORT - enable svc template support
 # OVN_ENABLE_DNSNAMERESOLVER - enable dns name resolver support
 # OVN_ALLOW_ICMP_NETPOL - allow ICMP and ICMPv6 regardless of network policy
