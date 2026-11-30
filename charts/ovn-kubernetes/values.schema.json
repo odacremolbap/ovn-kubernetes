@@ -229,7 +229,7 @@
         },
         "lFlowCacheLimitKb": {
           "type": "string",
-          "description": "Maximum size of ovn-controller's logical flow cache in KiB (\"\" leaves OVN's default, unlimited). OVN checks it against its own estimate of the cache size, which undercounts some entries, so ovn-controller can use more memory than this. Quote the value (--set-string): the schema types it as a string."
+          "description": "Maximum size of ovn-controller's logical flow cache in KiB (\"\" leaves OVN's default, unlimited). OVN checks it against its own estimate of the cache size, which undercounts some entries, so ovn-controller can use more memory than this. A full cache stops adding entries but evicts none, so later recomputes slow down. The cache grows with the node count, about 210 MB at 7003 nodes, and 524288 (512 MiB) allows for 10003. Quote the value (--set-string): the schema types it as a string."
         },
         "emptyLbEvents": {
           "type": "boolean",
@@ -832,7 +832,7 @@
                   }
                 }
               },
-              "description": "resource requests and limits for the nb-ovsdb container"
+              "description": "resource requests and limits for the nb-ovsdb container. Its memory grows with the node count; the limit allows for 10003 nodes."
             },
             "image": {
               "type": "object",
@@ -889,7 +889,7 @@
                   }
                 }
               },
-              "description": "resource requests and limits for the sb-ovsdb container"
+              "description": "resource requests and limits for the sb-ovsdb container. Its memory grows with the node count; the limit allows for 10003 nodes."
             },
             "image": {
               "type": "object",
@@ -950,7 +950,7 @@
                   }
                 }
               },
-              "description": "resource requests and limits for the ovn-northd container. At 5,000 nodes, northd was throttled at a 0.5 core limit while nodes joined."
+              "description": "resource requests and limits for the ovn-northd container. At 5,000 nodes, northd was throttled at a 0.5 core limit while nodes joined. Its memory grows with the node count; the limit allows for 10003 nodes."
             },
             "image": {
               "type": "object",
@@ -1007,7 +1007,7 @@
                   }
                 }
               },
-              "description": "resource requests and limits for the ovn-controller container. ovn-controller recomputes all logical flows when a node joins. At 5,000 nodes each recompute took about 6 s and was throttled at a 0.5 core limit."
+              "description": "resource requests and limits for the ovn-controller container. ovn-controller recomputes all logical flows when a node joins. At 5,000 nodes each recompute took about 6 s and was throttled at a 0.5 core limit. Its memory, lflow cache included, grows with the node count: about 690 MiB at 7003 nodes, so about 990 MiB at 10003."
             },
             "image": {
               "type": "object",

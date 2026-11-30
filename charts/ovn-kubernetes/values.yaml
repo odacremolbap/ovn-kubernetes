@@ -111,8 +111,11 @@ global:
   # -- Maximum size of ovn-controller's logical flow cache in KiB ("" leaves OVN's
   # default, unlimited). OVN checks it against its own estimate of the cache size,
   # which undercounts some entries, so ovn-controller can use more memory than this.
-  # Quote the value (--set-string): the schema types it as a string.
-  lFlowCacheLimitKb: "262144"
+  # A full cache stops adding entries but evicts none, so later recomputes slow
+  # down. The cache grows with the node count, about 210 MB at 7003 nodes, and
+  # 524288 (512 MiB) allows for 10003. Quote the value (--set-string): the schema
+  # types it as a string.
+  lFlowCacheLimitKb: "524288"
   # -- If set, then load balancers do not get deleted when all backends are removed
   emptyLbEvents: false
   # -- If set, enable persistent IPs

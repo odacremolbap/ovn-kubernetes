@@ -446,10 +446,10 @@ false
 			<td>global.lFlowCacheLimitKb</td>
 			<td>string</td>
 			<td><pre lang="json">
-"262144"
+"524288"
 </pre>
 </td>
-			<td>Maximum size of ovn-controller's logical flow cache in KiB ("" leaves OVN's default, unlimited). OVN checks it against its own estimate of the cache size, which undercounts some entries, so ovn-controller can use more memory than this. Quote the value (--set-string): the schema types it as a string.</td>
+			<td>Maximum size of ovn-controller's logical flow cache in KiB ("" leaves OVN's default, unlimited). OVN checks it against its own estimate of the cache size, which undercounts some entries, so ovn-controller can use more memory than this. A full cache stops adding entries but evicts none, so later recomputes slow down. The cache grows with the node count, about 210 MB at 7003 nodes, and 524288 (512 MiB) allows for 10003. Quote the value (--set-string): the schema types it as a string.</td>
 		</tr>
 		<tr>
 			<td>global.managedBGPASNumber</td>
@@ -1493,7 +1493,7 @@ null
 {
   "limits": {
     "cpu": "500m",
-    "memory": "256Mi"
+    "memory": "512Mi"
   },
   "requests": {
     "cpu": "10m",
@@ -1502,7 +1502,7 @@ null
 }
 </pre>
 </td>
-			<td>resource requests and limits for the nb-ovsdb container</td>
+			<td>resource requests and limits for the nb-ovsdb container. Its memory grows with the node count; the limit allows for 10003 nodes.</td>
 		</tr>
 		<tr>
 			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZoneNorthd.logging.level</td>
@@ -1528,17 +1528,17 @@ null
 			<td><pre lang="json">
 {
   "limits": {
-    "cpu": "500m",
-    "memory": "512Mi"
+    "cpu": "1",
+    "memory": "1Gi"
   },
   "requests": {
-    "cpu": "20m",
+    "cpu": "100m",
     "memory": "200Mi"
   }
 }
 </pre>
 </td>
-			<td>resource requests and limits for the ovn-northd container</td>
+			<td>resource requests and limits for the ovn-northd container. At 5,000 nodes, northd was throttled at a 0.5 core limit while nodes joined. Its memory grows with the node count; the limit allows for 10003 nodes.</td>
 		</tr>
 		<tr>
 			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZoneOvnHost.logging.level</td>
@@ -1555,17 +1555,17 @@ null
 			<td><pre lang="json">
 {
   "limits": {
-    "cpu": "500m",
-    "memory": "1Gi"
+    "cpu": "2",
+    "memory": "1536Mi"
   },
   "requests": {
-    "cpu": "60m",
-    "memory": "256Mi"
+    "cpu": "250m",
+    "memory": "512Mi"
   }
 }
 </pre>
 </td>
-			<td>resource requests and limits for the ovn-controller container</td>
+			<td>resource requests and limits for the ovn-controller container. ovn-controller recomputes all logical flows when a node joins. At 5,000 nodes each recompute took about 6 s and was throttled at a 0.5 core limit. Its memory, lflow cache included, grows with the node count: about 690 MiB at 7003 nodes, so about 990 MiB at 10003.</td>
 		</tr>
 		<tr>
 			<td>ovnkube-single-node-zone.ovnkubeSingleNodeZoneSbdb.logging.level</td>
@@ -1583,7 +1583,7 @@ null
 {
   "limits": {
     "cpu": "500m",
-    "memory": "512Mi"
+    "memory": "1Gi"
   },
   "requests": {
     "cpu": "10m",
@@ -1592,7 +1592,7 @@ null
 }
 </pre>
 </td>
-			<td>resource requests and limits for the sb-ovsdb container</td>
+			<td>resource requests and limits for the sb-ovsdb container. Its memory grows with the node count; the limit allows for 10003 nodes.</td>
 		</tr>
 		<tr>
 			<td>ovnkube-single-node-zone.podAnnotations</td>
