@@ -227,6 +227,14 @@
           "type": "boolean",
           "description": "Keep the transit switch ports of remote nodes in OVN's flood groups. False sets options:receive_multicast=false on them, so ovn-controller stops building the per-node flood flows that exceed OpenFlow's 64 KB limit past about 680 nodes, and broadcast and multicast between nodes over the transit switch stop. False needs enableMulticast false and OVN 26.03.3 or later, or any 26.09. Set it when the cluster is created: a change rewrites every remote port in every zone and starts a recompute on every node."
         },
+        "icRemoteNodeBatchInterval": {
+          "type": "integer",
+          "description": "Seconds that the default network's ovnkube-controller queues the interconnect writes of remote nodes (SB Chassis, transit switch port and routes) before it writes them in one SB and one NB transaction, so a wave of node joins costs about one OVN recompute per interval instead of one or more per node. A new node becomes reachable up to this much later. 0 writes each remote node at once."
+        },
+        "icRemoteNodeBatchSize": {
+          "type": "integer",
+          "description": "Queued remote nodes that are written before the interval ends. Only used when icRemoteNodeBatchInterval is above 0."
+        },
         "enableLFlowCache": {
           "type": "boolean",
           "description": "Enables the OVN logical flow cache. Without it, ovn-controller translates every logical flow again on each full recompute, and a node join causes one on every node."

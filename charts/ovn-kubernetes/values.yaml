@@ -112,6 +112,16 @@ global:
   # it when the cluster is created: a change rewrites every remote port in every
   # zone and starts a recompute on every node.
   transitSwitchRemoteFlood: true
+  # -- Seconds that the default network's ovnkube-controller queues the
+  # interconnect writes of remote nodes (SB Chassis, transit switch port and
+  # routes) before it writes them in one SB and one NB transaction, so a wave of
+  # node joins costs about one OVN recompute per interval instead of one or more
+  # per node. A new node becomes reachable up to this much later. 0 writes each
+  # remote node at once.
+  icRemoteNodeBatchInterval: 0
+  # -- Queued remote nodes that are written before the interval ends. Only used
+  # when icRemoteNodeBatchInterval is above 0.
+  icRemoteNodeBatchSize: 500
   # -- Enables the OVN logical flow cache. Without it, ovn-controller translates
   # every logical flow again on each full recompute, and a node join causes one on
   # every node.

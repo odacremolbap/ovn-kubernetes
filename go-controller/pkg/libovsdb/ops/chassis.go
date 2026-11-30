@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/sbdb"
@@ -143,6 +144,21 @@ func DeleteChassisWithPredicate(sbClient libovsdbclient.Client, p chassisPredica
 // CreateOrUpdateChassis creates or updates the chassis record along with the encap record
 func CreateOrUpdateChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis, encaps ...*sbdb.Encap) error {
 	m := newModelClient(sbClient)
+	if _, err := m.CreateOrUpdate(chassisOpModels(chassis, encaps)...); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// CreateOrUpdateChassisOps returns the ops that create or update the chassis record along
+// with its encap records, so that several chassis can be written in one transaction.
+func CreateOrUpdateChassisOps(sbClient libovsdbclient.Client, ops []ovsdb.Operation, chassis *sbdb.Chassis, encaps ...*sbdb.Encap) ([]ovsdb.Operation, error) {
+	m := newModelClient(sbClient)
+	return m.CreateOrUpdateOps(ops, chassisOpModels(chassis, encaps)...)
+}
+
+func chassisOpModels(chassis *sbdb.Chassis, encaps []*sbdb.Encap) []operationModel {
 	opModels := make([]operationModel, 0, len(encaps)+1)
 	for i := range encaps {
 		encap := encaps[i]
@@ -167,10 +183,5 @@ func CreateOrUpdateChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis
 		BulkOp:           false,
 	}
 
-	opModels = append(opModels, opModel)
-	if _, err := m.CreateOrUpdate(opModels...); err != nil {
-		return err
-	}
-
-	return nil
+	return append(opModels, opModel)
 }

@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -26,6 +28,14 @@ import (
 // in the OVN Southbound DB. It also creates the encap records.
 type ZoneChassisHandler struct {
 	sbClient libovsdbclient.Client
+	// remoteBatcher queues the remote chassis writes when batching is enabled, else nil.
+	remoteBatcher *remoteNodeBatcher[remoteChassis]
+}
+
+// remoteChassis is a queued remote chassis write.
+type remoteChassis struct {
+	chassis *sbdb.Chassis
+	encaps  []*sbdb.Encap
 }
 
 // NewZoneChassisHandler returns a new ZoneChassisHandler instance
@@ -35,8 +45,33 @@ func NewZoneChassisHandler(sbClient libovsdbclient.Client) *ZoneChassisHandler {
 	}
 }
 
+// EnableRemoteNodeBatching makes AddRemoteZoneNode queue the remote chassis writes and write
+// them in one SB transaction per window, or as soon as maxSize nodes are queued. onFlushError
+// gets the nodes of a failed write, which the caller must reconcile again. Call it before the
+// handler is used.
+func (zch *ZoneChassisHandler) EnableRemoteNodeBatching(window time.Duration, maxSize int, onFlushError func(nodeNames []string)) {
+	zch.remoteBatcher = newRemoteNodeBatcher("SB chassis", window, maxSize, zch.writeRemoteChassis, onFlushError)
+}
+
+// StopRemoteNodeBatching drops the queued remote chassis writes and waits for one in flight.
+// Later remote node adds write at once.
+func (zch *ZoneChassisHandler) StopRemoteNodeBatching() {
+	if zch.remoteBatcher != nil {
+		zch.remoteBatcher.stop()
+	}
+}
+
+// forgetRemoteNode drops a queued remote chassis write of the node and waits for one in
+// flight, so that what the caller writes or deletes next is not overwritten by it.
+func (zch *ZoneChassisHandler) forgetRemoteNode(nodeName string) {
+	if zch.remoteBatcher != nil {
+		zch.remoteBatcher.remove(nodeName)
+	}
+}
+
 // AddLocalZoneNode marks the chassis entry for the node in the SB DB to a local chassis
 func (zch *ZoneChassisHandler) AddLocalZoneNode(node *corev1.Node) error {
+	zch.forgetRemoteNode(node.Name)
 	if err := zch.createOrUpdateNodeChassis(node, false); err != nil {
 		return fmt.Errorf("failed to update chassis to local for local node %s, error: %w", node.Name, err)
 	}
@@ -47,15 +82,49 @@ func (zch *ZoneChassisHandler) AddLocalZoneNode(node *corev1.Node) error {
 // AddRemoteZoneNode creates the remote chassis for the remote zone node in the SB DB or marks
 // the entry as remote if it was local chassis earlier.
 func (zch *ZoneChassisHandler) AddRemoteZoneNode(node *corev1.Node) error {
-	if err := zch.createOrUpdateNodeChassis(node, true); err != nil {
+	var err error
+	if zch.remoteBatcher == nil {
+		err = zch.createOrUpdateNodeChassis(node, true)
+	} else {
+		err = zch.queueRemoteNodeChassis(node)
+	}
+	if err != nil {
 		return fmt.Errorf("failed to create or update chassis to remote for remote node %s, error: %w", node.Name, err)
 	}
 
 	return nil
 }
 
+// queueRemoteNodeChassis queues the remote chassis write of the node. Annotation errors are
+// returned at once, as without batching.
+func (zch *ZoneChassisHandler) queueRemoteNodeChassis(node *corev1.Node) error {
+	chassis, encaps, err := nodeChassis(node, true)
+	if err != nil {
+		return err
+	}
+	return zch.remoteBatcher.add(node.Name, remoteChassis{chassis: chassis, encaps: encaps}, func() error {
+		return libovsdbops.CreateOrUpdateChassis(zch.sbClient, chassis, encaps...)
+	})
+}
+
+// writeRemoteChassis writes the queued remote chassis and their encaps in one SB transaction.
+func (zch *ZoneChassisHandler) writeRemoteChassis(entries map[string]remoteChassis) error {
+	var ops []ovsdb.Operation
+	var err error
+	for _, nodeName := range sets.List(sets.KeySet(entries)) {
+		entry := entries[nodeName]
+		ops, err = libovsdbops.CreateOrUpdateChassisOps(zch.sbClient, ops, entry.chassis, entry.encaps...)
+		if err != nil {
+			return fmt.Errorf("failed to build the chassis ops of remote node %s: %w", nodeName, err)
+		}
+	}
+	_, err = libovsdbops.TransactAndCheck(zch.sbClient, ops)
+	return err
+}
+
 // DeleteRemoteZoneNode deletes the remote chassis (if it exists) for the node.
 func (zch *ZoneChassisHandler) DeleteRemoteZoneNode(node *corev1.Node) error {
+	zch.forgetRemoteNode(node.Name)
 	chassisID, err := util.ParseNodeChassisIDAnnotation(node)
 	if err != nil {
 		// if the chassis annotation wasn't found, there's no chance we'll find it at the next retry, since
@@ -127,6 +196,15 @@ func (zic *ZoneChassisHandler) SyncNodes(kNodes []interface{}) error {
 
 // createOrUpdateNodeChassis creates or updates the node chassis to local or remote.
 func (zch *ZoneChassisHandler) createOrUpdateNodeChassis(node *corev1.Node, isRemote bool) error {
+	chassis, encaps, err := nodeChassis(node, isRemote)
+	if err != nil {
+		return err
+	}
+	return libovsdbops.CreateOrUpdateChassis(zch.sbClient, chassis, encaps...)
+}
+
+// nodeChassis returns the node's chassis and encap rows, local or remote.
+func nodeChassis(node *corev1.Node, isRemote bool) (*sbdb.Chassis, []*sbdb.Encap, error) {
 	// Get the chassis id.
 	chassisID, err := util.ParseNodeChassisIDAnnotation(node)
 	if err != nil {
@@ -134,14 +212,14 @@ func (zch *ZoneChassisHandler) createOrUpdateNodeChassis(node *corev1.Node, isRe
 		if isRemote {
 			parsedErr = ovntypes.NewSuppressedError(err)
 		}
-		return fmt.Errorf("failed to parse node chassis-id for node - %s, error: %w",
+		return nil, nil, fmt.Errorf("failed to parse node chassis-id for node - %s, error: %w",
 			node.Name, parsedErr)
 	}
 
 	// Get the encap IPs.
 	encapIPs, err := util.ParseNodeEncapIPsAnnotation(node)
 	if err != nil {
-		return fmt.Errorf("failed to parse node-encap-ips for node - %s, error: %w",
+		return nil, nil, fmt.Errorf("failed to parse node-encap-ips for node - %s, error: %w",
 			node.Name, err)
 	}
 
@@ -177,5 +255,5 @@ func (zch *ZoneChassisHandler) createOrUpdateNodeChassis(node *corev1.Node, isRe
 		chassis.Hostname = node.Name
 	}
 
-	return libovsdbops.CreateOrUpdateChassis(zch.sbClient, &chassis, encaps...)
+	return &chassis, encaps, nil
 }

@@ -21,6 +21,7 @@ import (
 	hotypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/hybrid-overlay/pkg/types"
 	houtil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/hybrid-overlay/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -723,6 +724,28 @@ func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(_ context.Context, n
 	}
 
 	return utilerrors.Join(errs...)
+}
+
+// batchRemoteZoneNodes makes the chassis and interconnect handlers queue the writes of remote
+// nodes and write each kind in one transaction per window, or once batchSize nodes are queued.
+// A queued add returns success at once, so addUpdateRemoteNodeEvent clears syncZoneICFailed
+// before the write happens; retryRemoteZoneNodes handles a write that then fails.
+func (oc *DefaultNetworkController) batchRemoteZoneNodes(window time.Duration, batchSize int) {
+	oc.zoneChassisHandler.EnableRemoteNodeBatching(window, batchSize, oc.retryRemoteZoneNodes)
+	oc.zoneICHandler.EnableRemoteNodeBatching(window, batchSize, oc.retryRemoteZoneNodes)
+}
+
+// retryRemoteZoneNodes marks the nodes of a failed batched write in syncZoneICFailed and
+// reconciles them again. Without the mark, a reconcile of a node that did not change would not
+// sync its interconnect state, and nothing else would retry the lost write. The mark is set
+// under the network lock, after any reconcile of the network in progress: that reconcile may
+// clear syncZoneICFailed for a node it queued just before this write failed.
+func (oc *DefaultNetworkController) retryRemoteZoneNodes(nodeNames []string) {
+	for _, nodeName := range nodeNames {
+		oc.nodeReconciler.ReconcileNetworkWithPreflight(nodeName, oc.GetNetworkName(), func(nodecontroller.NodeHandler) {
+			oc.syncZoneICFailed.Store(nodeName, true)
+		})
+	}
 }
 
 func (oc *DefaultNetworkController) addUpdateRemoteNodeEvent(node *corev1.Node, syncZoneIC bool) error {
