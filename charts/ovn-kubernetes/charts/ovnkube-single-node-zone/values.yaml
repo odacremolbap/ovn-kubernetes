@@ -45,26 +45,28 @@ ovnkubeSingleNodeZoneNbdb:
   # under 500. An integer (--set, not --set-string). Changing it rolls every
   # ovnkube-node pod.
   northdBackoffIntervalMs: 0
-  # -- resource requests and limits for the nb-ovsdb container
+  # -- resource requests and limits for the nb-ovsdb container. Its memory grows
+  # with the node count; the limit allows for 10003 nodes.
   resources:
     requests:
       cpu: 10m
       memory: 100Mi
     limits:
       cpu: 500m
-      memory: 256Mi
+      memory: 512Mi
 
 ovnkubeSingleNodeZoneSbdb:
   logging:
     level: "-vconsole:info -vfile:info"
-  # -- resource requests and limits for the sb-ovsdb container
+  # -- resource requests and limits for the sb-ovsdb container. Its memory grows
+  # with the node count; the limit allows for 10003 nodes.
   resources:
     requests:
       cpu: 10m
       memory: 256Mi
     limits:
       cpu: 500m
-      memory: 512Mi
+      memory: 1Gi
 
 ovnkubeSingleNodeZoneNorthd:
   logging:
@@ -76,28 +78,31 @@ ovnkubeSingleNodeZoneNorthd:
   # long plus 5 minutes after it stops.
   readinessMaxLagSeconds: 600
   # -- resource requests and limits for the ovn-northd container. At 5,000 nodes,
-  # northd was throttled at a 0.5 core limit while nodes joined.
+  # northd was throttled at a 0.5 core limit while nodes joined. Its memory grows
+  # with the node count; the limit allows for 10003 nodes.
   resources:
     requests:
       cpu: "100m"
       memory: 200Mi
     limits:
       cpu: "1"
-      memory: 512Mi
+      memory: 1Gi
 
 ovnkubeSingleNodeZoneOvnHost:
   logging:
     level: "-vconsole:info"
   # -- resource requests and limits for the ovn-controller container. ovn-controller
   # recomputes all logical flows when a node joins. At 5,000 nodes each recompute
-  # took about 6 s and was throttled at a 0.5 core limit.
+  # took about 6 s and was throttled at a 0.5 core limit. Its memory, lflow cache
+  # included, grows with the node count: about 690 MiB at 7003 nodes, so about
+  # 990 MiB at 10003.
   resources:
     requests:
       cpu: "250m"
-      memory: 256Mi
+      memory: 512Mi
     limits:
       cpu: "2"
-      memory: 1Gi
+      memory: 1536Mi
 
 affinity:
   nodeAffinity:
