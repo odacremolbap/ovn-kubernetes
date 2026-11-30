@@ -1,10 +1,107 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 
 ARG BASE_IMAGE=artifactory.nvidia.com/sw-ipp-lws2-internal-docker/base-container/ubuntu:24.04-fips-stig_lws_pb@sha256:35955f271108aead7d93eaff2e18bb1a1ae2364b871fd2d1acc752432214c0c9
+# Declared before the first FROM so that the ovn-files stage below can pick
+# the stage that matches it.
+ARG OVN_SOURCE=artifactory
 FROM golang:1.26.10@sha256:36775b15988ba37410576be98e8628fc1bf25a09c3d9afc7f5e3c3d328a063ae as builder
 ARG OVN_K8S_SRC_ROOT=.
 COPY ${OVN_K8S_SRC_ROOT} /ovn-kubernetes
 RUN make bld -C /ovn-kubernetes/dist/images
+
+# OVN_SOURCE=source builds OVN from OVN_REPO at OVN_GITREF and applies
+# dist/images/ovn-patches/*.patch in name order. OVS is fetched at the commit
+# that OVN pins as its ovs submodule and only supplies the libraries that OVN
+# links statically; the image still runs the OVS from OVS_SOURCE. The stage
+# starts from the runtime base, so the binaries link against the shared
+# libraries that the final stage installs.
+FROM ${BASE_IMAGE} AS ovn-build
+USER root
+ARG OVN_REPO=https://github.com/ovn-org/ovn.git
+ARG OVS_REPO=https://github.com/openvswitch/ovs.git
+# branch-26.09 on 2026-11-26, version 26.09.1. Its NB and SB schemas, 7.19.0
+# and 21.13.0, are the ones go-controller/pkg/nbdb and pkg/sbdb are generated
+# from.
+ARG OVN_GITREF=221a90913c31b8dd1ff6849a8f07f3bb7a8e71d3
+RUN export DEBIAN_FRONTEND=noninteractive \
+&& apt-get update \
+&& apt-get install -y --no-install-recommends autoconf automake build-essential ca-certificates git \
+   libcap-ng-dev libssl-dev libtool libunbound-dev libunwind-dev pkg-config python3 \
+&& rm -rf /var/lib/apt/lists/*
+# A branch or tag can move between two builds of the same Dockerfile, so only
+# a full commit is accepted.
+WORKDIR /root/ovn
+RUN printf '%s\n' "${OVN_GITREF}" | grep -Eqx '[0-9a-f]{40}' \
+   || { echo "OVN_GITREF must be a full 40-character commit, got '${OVN_GITREF}'" >&2; exit 1; } \
+&& git init -q . \
+&& git fetch -q --depth 1 "${OVN_REPO}" "${OVN_GITREF}" \
+&& git checkout -q --detach FETCH_HEAD \
+&& git init -q ovs \
+&& git -C ovs fetch -q --depth 1 "${OVS_REPO}" "$(git rev-parse HEAD:ovs)" \
+&& git -C ovs checkout -q --detach FETCH_HEAD
+WORKDIR /root/ovn/ovs
+RUN ./boot.sh \
+&& ./configure --prefix=/usr --localstatedir=/var --sysconfdir=/etc --enable-ssl \
+&& make -j"$(nproc)"
+# The directories match Ubuntu's OVN packages, so ovn-ctl keeps the NB and SB
+# databases in /var/lib/ovn inside the container, as with OVN_SOURCE=uca.
+# Upstream's default, /etc/ovn, would put them on the host through the
+# chart's mount and keep them across restarts. The version suffix makes
+# "ovn-northd --version" and the ovn_controller_build_info metric name the
+# commit, and the number of patches applied on top of it. Only debug info is
+# stripped: the symbol tables stay, so perf profiles, backtraces and cores
+# name the functions of OVN and of the OVS code linked into it, for about
+# 1 MB more per daemon than install-strip.
+WORKDIR /root/ovn
+COPY dist/images/ovn-patches/ /root/ovn-patches/
+RUN patches=0 \
+&& for p in /root/ovn-patches/*.patch; do \
+       [ -e "$p" ] || continue; \
+       git apply --verbose "$p" || exit 1; \
+       patches=$((patches + 1)); \
+   done \
+&& suffix="-g$(git rev-parse --short=12 HEAD)" \
+&& if [ "${patches}" -gt 0 ]; then suffix="${suffix}-p${patches}"; fi \
+&& ./boot.sh \
+&& ./configure --prefix=/usr --localstatedir=/var --sysconfdir=/etc --with-dbdir=/var/lib/ovn \
+   --enable-ssl --with-ovs-source=/root/ovn/ovs --with-version-suffix="${suffix}" \
+&& make -j"$(nproc)" \
+&& make install DESTDIR=/root/ovn-destdir \
+&& for f in $(find /root/ovn-destdir -type f); do \
+       if [ "$(head -c 4 "$f" | tail -c 3)" = ELF ]; then strip --strip-debug "$f" || exit 1; fi; \
+   done
+# Stage the files that OVN's ovn-common, ovn-host and ovn-central packages
+# install (debian/*.install), less libovn, which this build links statically,
+# plus the ovn-detrace link that ovn-common's postinst creates and that
+# ovnkube-trace runs. runtime-depends holds the dependencies on the packages
+# with the shared libraries the binaries need, in the form a package's Depends
+# field takes.
+RUN mkdir -p /ovn/root \
+&& cd /root/ovn-destdir \
+&& for f in $(cat /root/ovn/debian/ovn-common.install /root/ovn/debian/ovn-host.install /root/ovn/debian/ovn-central.install); do \
+       case "$f" in usr/lib/*) continue ;; esac; \
+       cp -a --parents "$f" /ovn/root/ || exit 1; \
+   done \
+&& ln -s ovn_detrace.py /ovn/root/usr/bin/ovn-detrace \
+&& cd /root/ovn \
+&& elves="" \
+&& for f in /ovn/root/usr/bin/*; do \
+       if [ "$(head -c 4 "$f" | tail -c 3)" = ELF ]; then elves="${elves} -e${f}"; fi; \
+   done \
+&& dpkg-shlibdeps -O ${elves} | sed -n 's/^shlibs:Depends=//p' > /ovn/runtime-depends \
+&& grep -q . /ovn/runtime-depends \
+&& cat /ovn/runtime-depends \
+&& /ovn/root/usr/bin/ovn-northd --version
+
+# The final stage mounts /ovn from ovn-files. Only OVN_SOURCE=source puts
+# files there; the package sources get an empty directory, so they never run
+# the ovn-build stage.
+FROM ${BASE_IMAGE} AS ovn-files-artifactory
+USER root
+RUN mkdir /ovn
+FROM ovn-files-artifactory AS ovn-files-uca
+FROM ovn-build AS ovn-files-source
+FROM ovn-files-${OVN_SOURCE} AS ovn-files
 
 FROM ${BASE_IMAGE} as ovnk8s
 USER root
@@ -14,7 +111,7 @@ ARG OVN_VER  # Example: 24.03.2.e9db0dbb.21320785
 ARG DIST_CODE=noble
 ARG K8S_VER=v1.37
 ARG OVS_SOURCE=artifactory
-ARG OVN_SOURCE=artifactory
+ARG OVN_SOURCE
 ARG CLOUD_ARCHIVE=gazpacho
 ARG UCA_OVN_VER=26.03.0-2~cloud0
 ARG DOCA_RELEASE=3.5.0
@@ -23,7 +120,22 @@ ARG TARGETARCH
 # Each package source is selected independently. Only Artifactory needs a secret.
 COPY dist/images/install-ovn-ovs.sh /tmp/install-ovn-ovs.sh
 RUN --mount=type=secret,id=artifactory_cert \
+    --mount=type=bind,from=ovn-files,source=/ovn,target=/tmp/ovn-files \
     sh /tmp/install-ovn-ovs.sh && rm /tmp/install-ovn-ovs.sh
+
+# libovsdb refuses an OVN database whose schema lacks a column that the
+# generated models use. An image whose OVN does not match the models builds
+# cleanly, and then ovnkube-controller crash-loops and no node becomes Ready,
+# so fail the build here instead, whatever OVN_SOURCE installed.
+# OVN_SCHEMA_CHECK=compatible (the default) fails on a schema older than the
+# models or with another major version, which by OVSDB's versioning rules lack
+# columns or change them; libovsdb accepts a newer minor or patch version.
+# exact fails on any version but the models' own, and off skips the check.
+ARG OVN_SCHEMA_CHECK=compatible
+RUN --mount=type=bind,source=dist/images/check-ovn-schemas.sh,target=/tmp/check-ovn-schemas.sh \
+    --mount=type=bind,source=go-controller/pkg/nbdb/model.go,target=/tmp/nbdb-model.go \
+    --mount=type=bind,source=go-controller/pkg/sbdb/model.go,target=/tmp/sbdb-model.go \
+    OVN_SCHEMA_CHECK="${OVN_SCHEMA_CHECK}" sh /tmp/check-ovn-schemas.sh /tmp/nbdb-model.go /tmp/sbdb-model.go
 
 COPY dist/images/install-kubectl.sh /tmp/install-kubectl.sh
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \

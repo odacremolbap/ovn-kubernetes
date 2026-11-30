@@ -75,7 +75,10 @@ ubuntu-nv-image: UCA_OVN_VER ?= 26.03.0-2~cloud0
 ubuntu-nv-image: DOCA_RELEASE ?= 3.5.0
 ubuntu-nv-image: NV_ARTIFACTORY_SECRET_ARG = --secret id=artifactory_cert,env=NV_ARTIFACTORY_CERT
 
-# For public DOCA OVS with OVN 26.03: OVS_SOURCE=doca OVN_SOURCE=uca.
+# For public DOCA OVS with OVN built from source: OVS_SOURCE=doca OVN_SOURCE=source.
+# OVN_GITREF, a full commit, overrides the Dockerfile's pin for that build.
+# OVN_SCHEMA_CHECK (compatible, exact or off) overrides the Dockerfile's
+# schema check mode, compatible.
 ubuntu-nv-image:
 	cd $(abspath $(CURDIR)/../..) && ${OCI_BIN} build \
 		-t ovn-kube-ubuntu$(IMAGE_ARCH) \
@@ -83,6 +86,8 @@ ubuntu-nv-image:
 		-f dist/images/Dockerfile.ubuntu.nv \
 		--build-arg OVS_SOURCE=${OVS_SOURCE} \
 		--build-arg OVN_SOURCE=${OVN_SOURCE} \
+		$(if $(OVN_GITREF),--build-arg OVN_GITREF=${OVN_GITREF}) \
+		$(if $(OVN_SCHEMA_CHECK),--build-arg OVN_SCHEMA_CHECK=${OVN_SCHEMA_CHECK}) \
 		--build-arg CLOUD_ARCHIVE=${CLOUD_ARCHIVE} \
 		--build-arg UCA_OVN_VER=${UCA_OVN_VER} \
 		--build-arg DOCA_RELEASE=${DOCA_RELEASE} \

@@ -4,6 +4,9 @@ set -eu
 
 export DEBIAN_FRONTEND=noninteractive
 
+# Dockerfile.ubuntu.nv mounts the files of an OVN_SOURCE=source build here.
+ovn_files=/tmp/ovn-files
+
 require_noble() {
     . /etc/os-release
     if [ "${VERSION_CODENAME}" != noble ]; then
@@ -84,6 +87,16 @@ install_ovn() {
                 "ovn-common=${UCA_OVN_VER}" "ovn-host=${UCA_OVN_VER}" \
                 "ovn-central=${UCA_OVN_VER}"
             ;;
+        source)
+            # The ovn-build stage of Dockerfile.ubuntu.nv staged the OVN files
+            # under root/ and wrote the dependencies of its binaries on
+            # shared libraries to runtime-depends. satisfy installs what is
+            # missing and, like a package's Depends, leaves alone an installed
+            # library that already meets them, such as a base image's OpenSSL.
+            apt-get satisfy -y --no-install-recommends \
+                "$(cat "${ovn_files}/runtime-depends")"
+            cp -a "${ovn_files}/root/." /
+            ;;
         *)
             echo "Unknown OVN_SOURCE: ${OVN_SOURCE}" >&2
             exit 1
@@ -100,7 +113,7 @@ case "${OVS_SOURCE}" in
         ;;
 esac
 case "${OVN_SOURCE}" in
-    artifactory|uca)
+    artifactory|uca|source)
         ;;
     *)
         echo "Unknown OVN_SOURCE: ${OVN_SOURCE}" >&2
