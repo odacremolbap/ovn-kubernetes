@@ -651,9 +651,11 @@ spec:
         # ovnkube-node-liveness-check.sh checks
         # - 10-ovn-kubernetes.conf is present
         # - ovn-cni-server.sock is serving cni requests
+        # Its curl to the socket stops at 8 s, so a 10 s timeoutSeconds lets the script
+        # report a slow CNI server itself; keep the two in step if you change either.
         # The startup probe runs the same check. The kubelet runs neither liveness nor
         # readiness until it passes, which gives a slow start periodSeconds x
-        # failureThreshold instead of the liveness probe's 90 to 120 seconds.
+        # failureThreshold instead of the liveness probe's 150 to 180 seconds.
         {{- $startupProbe := .Values.ovnkubeSingleNodeZone.startupProbe | default dict }}
         startupProbe:
           exec:
@@ -663,24 +665,28 @@ spec:
           failureThreshold: {{ $startupProbe.failureThreshold | default 420 }}
           periodSeconds: {{ $startupProbe.periodSeconds | default 10 }}
           successThreshold: 1
-          timeoutSeconds: {{ $startupProbe.timeoutSeconds | default 5 }}
+          timeoutSeconds: {{ $startupProbe.timeoutSeconds | default 10 }}
+        # Once the startup probe has passed, this is the only probe here that restarts
+        # the container. On a worker whose CPU is busy with node joins a check can run
+        # slow, so a restart needs five failed checks in a row, about 150 s.
         livenessProbe:
           exec:
             command:
             - /bin/bash
             - /root/ovnkube-node-liveness-check.sh
-          failureThreshold: 3
+          failureThreshold: 5
           initialDelaySeconds: 30
           periodSeconds: 30
           successThreshold: 1
-          timeoutSeconds: 5
+          timeoutSeconds: 10
         # ovnkube-node-readiness-check.sh checks
         # - whether the metrics server is running since it is one of the last things we do,
         # - also checks if we can access KUBERNETES_SERVICE_HOST:KUBERNETES_SERVICE_PORT
         # - also checks if we can access coredns service
         # Each step in the script is time-bounded (worst case 13s in total) so that it
         # always finishes within timeoutSeconds and names the failing check; keep the
-        # two in step if you change either.
+        # two in step if you change either. failureThreshold 5 needs five failures in a
+        # row, about 150 s, before the pod turns NotReady.
         readinessProbe:
           exec:
             command:
@@ -689,6 +695,7 @@ spec:
           initialDelaySeconds: 30
           timeoutSeconds: 15
           periodSeconds: 30
+          failureThreshold: 5
 
       # end of container
 

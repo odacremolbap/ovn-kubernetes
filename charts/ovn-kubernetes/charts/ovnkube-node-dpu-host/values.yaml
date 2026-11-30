@@ -33,7 +33,7 @@ mgmtPortVFsCount: 1
 # failureThreshold, 30 minutes by default.
 startupProbe:
   periodSeconds: 10
-  timeoutSeconds: 5
+  timeoutSeconds: 10
   failureThreshold: 180
 
 # -- update strategy for the ovnkube-node-dpu-host DaemonSet. On a large cluster a
