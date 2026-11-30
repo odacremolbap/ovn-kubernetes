@@ -55,6 +55,11 @@ const (
 	// SB_Global options when it runs.
 	e2eTimestampOption = "options:e2e_timestamp"
 
+	// lflowReadyFile caches, in ovn-controller's run directory, the pid and
+	// start time of the ovn-controller process whose lflow_run counter was
+	// last seen above 0.
+	lflowReadyFile = "ovn-controller.lflow-ready"
+
 	defaultProcRoot = "/proc"
 )
 
@@ -62,13 +67,18 @@ type readinessFunc func(string) error
 
 // readinessCallbacks maps each --target to its check.
 func readinessCallbacks(northdMaxLag time.Duration) map[string]readinessFunc {
+	ovnController := &ovnControllerProbe{
+		ovnRunDir: config.OvnSouth.RunDir,
+		ovsRunDir: config.OvsPaths.RunDir,
+		procRoot:  defaultProcRoot,
+	}
 	northd := &northdProbe{
 		pidFile:  filepath.Join(config.OvnNorth.RunDir, "ovn-northd.pid"),
 		procRoot: defaultProcRoot,
 		maxLag:   northdMaxLag,
 	}
 	return map[string]readinessFunc{
-		"ovn-controller": ovnControllerReadiness,
+		"ovn-controller": ovnController.check,
 		"ovnnb-db":       ovnNBDBReadiness,
 		"ovnsb-db":       ovnSBDBReadiness,
 		"ovn-northd":     northd.check,
@@ -77,38 +87,102 @@ func readinessCallbacks(northdMaxLag time.Duration) map[string]readinessFunc {
 	}
 }
 
-// checkProcessRunning fails when the daemon's pid file is missing or names a
-// process that has exited or is stopped. An appctl call alone cannot tell a
-// stopped daemon from a busy one: the call times out in both cases.
-func checkProcessRunning(name, pidFile, procRoot string) error {
+// runningProcess returns the pid in the daemon's pid file and its process
+// state. It fails when the pid file is missing or names a process that has
+// exited or is stopped. An appctl call alone cannot tell a stopped daemon from
+// a busy one: the call times out in both cases.
+func runningProcess(name, pidFile, procRoot string) (int, *util.ProcStat, error) {
 	data, err := os.ReadFile(pidFile)
 	if err != nil {
-		return fmt.Errorf("%s is not running: %v", name, err)
+		return 0, nil, fmt.Errorf("%s is not running: %v", name, err)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil {
-		return fmt.Errorf("invalid pid file %s: %v", pidFile, err)
+		return 0, nil, fmt.Errorf("invalid pid file %s: %v", pidFile, err)
 	}
 	stat, err := util.ReadProcStat(procRoot, pid)
 	if err != nil {
-		return fmt.Errorf("%s (pid %d) is not running: %v", name, pid, err)
+		return 0, nil, fmt.Errorf("%s (pid %d) is not running: %v", name, pid, err)
 	}
 	if stat.Gone() {
-		return fmt.Errorf("%s (pid %d) has exited, process state %s", name, pid, stat.State)
+		return 0, nil, fmt.Errorf("%s (pid %d) has exited, process state %s", name, pid, stat.State)
 	}
 	if stat.Stopped() {
-		return fmt.Errorf("%s (pid %d) is stopped, process state %s", name, pid, stat.State)
+		return 0, nil, fmt.Errorf("%s (pid %d) is stopped, process state %s", name, pid, stat.State)
+	}
+	return pid, stat, nil
+}
+
+// ovnControllerProbe checks that ovn-controller is connected to the SB
+// database and has computed logical flows once, and that the host's
+// ovsdb-server and ovs-vswitchd answer.
+type ovnControllerProbe struct {
+	// ovnRunDir holds ovn-controller's pid file and the lflow_run cache. It is
+	// a hostPath, so the cache outlives the container.
+	ovnRunDir string
+	// ovsRunDir holds the pid files of the host's ovsdb-server and ovs-vswitchd.
+	ovsRunDir string
+	// procRoot is /proc except in tests.
+	procRoot string
+}
+
+// check is the ovn-controller readiness check. ovn-controller answers appctl
+// only between runs of its main loop, and every node join forces a full
+// recompute on every node, so a connection-status call that times out while
+// ovn-controller keeps using CPU counts as busy (util.RunOVSAppctlBusyAware).
+// The lflow_run check costs another call of up to 12 s, so it runs only until
+// it first passes for a process. The worst case is 12 + 12 + 5 + 5 = 34 s for
+// a new process and 22 s after that.
+func (p *ovnControllerProbe) check(target string) error {
+	pid, stat, err := runningProcess(target, filepath.Join(p.ovnRunDir, "ovn-controller.pid"), p.procRoot)
+	if err != nil {
+		return err
+	}
+	output, busy, err := util.RunOVSAppctlBusyAware(p.procRoot, pid, readinessCallTimeout, "-t", target, "connection-status")
+	if err != nil {
+		return fmt.Errorf("failed getting connection status of %q: %v", target, err)
+	} else if !busy && output != "connected" {
+		return fmt.Errorf("%q is not connected to OVN SB database, status: (%s)", target, output)
+	}
+	if err = p.checkLflowRun(target, pid, stat.StartTime); err != nil {
+		return err
+	}
+
+	// Ensure that the ovs-vswitchd and ovsdb-server processes that ovn-controller
+	// dependent on are running and you need to use ovs-appctl via the unix control path
+	ovsdbPid, err := os.ReadFile(filepath.Join(p.ovsRunDir, "ovsdb-server.pid"))
+	if err != nil {
+		return fmt.Errorf("failed to get pid for ovsdb-server process: %v", err)
+	}
+	ctlFile := filepath.Join(p.ovsRunDir, fmt.Sprintf("ovsdb-server.%s.ctl", strings.Trim(string(ovsdbPid), " \n")))
+	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", ctlFile, "ovsdb-server/list-dbs")
+	if err != nil {
+		return fmt.Errorf("failed retrieving list of databases from ovsdb-server: %v", err)
+	}
+
+	ovsPid, err := os.ReadFile(filepath.Join(p.ovsRunDir, "ovs-vswitchd.pid"))
+	if err != nil {
+		return fmt.Errorf("failed to get pid for ovs-vswitchd process: %v", err)
+	}
+	ctlFile = filepath.Join(p.ovsRunDir, fmt.Sprintf("ovs-vswitchd.%s.ctl", strings.Trim(string(ovsPid), " \n")))
+	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", ctlFile, "ofproto/list")
+	if err != nil {
+		return fmt.Errorf("failed to retrieve ofproto instances from ovs-vswitchd: %v", err)
 	}
 	return nil
 }
 
-func ovnControllerReadiness(target string) error {
-	// Check if ovn-controller is connected to OVN SB
-	output, _, err := util.RunOVSAppctlWithTimeout(readinessCallTimeout, "-t", target, "connection-status")
-	if err != nil {
-		return fmt.Errorf("failed getting connection status of %q: (%v)", target, err)
-	} else if output != "connected" {
-		return fmt.Errorf("%q is not connected to OVN SB database, status: (%s)", target, output)
+// checkLflowRun fails until ovn-controller has computed logical flows once,
+// that is, until its lflow_run counter is above 0. The counter never drops
+// within one process, so the first pass is cached in lflowReadyFile, keyed by
+// pid and start time, and later probes skip the call. The pid alone is not
+// enough: ovn-controller runs in its container's PID namespace, so a restarted
+// container usually gets the same pid, and the cache file outlives it.
+func (p *ovnControllerProbe) checkLflowRun(target string, pid int, startTime uint64) error {
+	cacheFile := filepath.Join(p.ovnRunDir, lflowReadyFile)
+	key := fmt.Sprintf("%d %d", pid, startTime)
+	if cached, err := os.ReadFile(cacheFile); err == nil && strings.TrimSpace(string(cached)) == key {
+		return nil
 	}
 	result, _, err := util.RunOVSAppctlWithTimeout(readinessCallTimeout, "-t", target, "coverage/read-counter", "lflow_run")
 	if err != nil {
@@ -116,29 +190,32 @@ func ovnControllerReadiness(target string) error {
 	} else if result == "0" {
 		return fmt.Errorf("%q has not completed logical flows processing yet", target)
 	}
-
-	// Ensure that the ovs-vswitchd and ovsdb-server processes that ovn-controller
-	// dependent on are running and you need to use ovs-appctl via the unix control path
-	ovsdbPid, err := os.ReadFile("/var/run/openvswitch/ovsdb-server.pid")
-	if err != nil {
-		return fmt.Errorf("failed to get pid for ovsdb-server process: %v", err)
-	}
-	ctlFile := fmt.Sprintf("/var/run/openvswitch/ovsdb-server.%s.ctl", strings.Trim(string(ovsdbPid), " \n"))
-	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", ctlFile, "ovsdb-server/list-dbs")
-	if err != nil {
-		return fmt.Errorf("failed retrieving list of databases from ovsdb-server: %v", err)
-	}
-
-	ovsPid, err := os.ReadFile("/var/run/openvswitch/ovs-vswitchd.pid")
-	if err != nil {
-		return fmt.Errorf("failed to get pid for ovs-vswitchd process: %v", err)
-	}
-	ctlFile = fmt.Sprintf("/var/run/openvswitch/ovs-vswitchd.%s.ctl", strings.Trim(string(ovsPid), " \n"))
-	_, _, err = util.RunOVSAppctlWithTimeout(5, "-t", ctlFile, "ofproto/list")
-	if err != nil {
-		return fmt.Errorf("failed to retrieve ofproto instances from ovs-vswitchd: %v", err)
+	if err = replaceFile(cacheFile, key+"\n"); err != nil {
+		klog.Warningf("Failed to cache the lflow_run result of %s in %s: %v", target, cacheFile, err)
 	}
 	return nil
+}
+
+// replaceFile writes content to path through a temporary file and a rename,
+// so a reader never sees a partial file.
+func replaceFile(path, content string) (err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			os.Remove(f.Name())
+		}
+	}()
+	if _, err = f.WriteString(content); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func ovnNBDBReadiness(target string) error {
@@ -210,7 +287,7 @@ type northdProbe struct {
 // NB_Global options to SB_Global when it runs, so NB minus SB is how far
 // northd trails. Writing the key does not force a full northd run.
 func (p *northdProbe) check(target string) error {
-	if err := checkProcessRunning(target, p.pidFile, p.procRoot); err != nil {
+	if _, _, err := runningProcess(target, p.pidFile, p.procRoot); err != nil {
 		return err
 	}
 	stdout, stderr, err := util.RunOVNAppctlWithTimeout(northdStatusTimeout, "-t", target, "status")

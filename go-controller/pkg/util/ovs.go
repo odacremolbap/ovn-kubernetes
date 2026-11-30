@@ -443,6 +443,52 @@ func RunOVSAppctlWithTimeout(timeout int, args ...string) (string, string, error
 	return strings.Trim(strings.TrimSpace(stdout.String()), "\""), stderr.String(), err
 }
 
+// appctlBusyCPUPercent is the share of a timed-out appctl call, in percent,
+// that the target must have spent on CPU for RunOVSAppctlBusyAware to count it
+// as busy rather than hung: 3.6 s of CPU in a 12 s call.
+const appctlBusyCPUPercent = 30
+
+// RunOVSAppctlBusyAware runs ovs-appctl --timeout=<timeout> against a daemon
+// that answers appctl only between runs of its main loop, such as
+// ovn-controller during a full recompute. pid is the daemon's process in the
+// PID namespace that procRoot shows. When the call times out while the daemon
+// is neither stopped nor gone and used at least appctlBusyCPUPercent of the
+// timeout on CPU during the call, the daemon counts as busy: busy is true,
+// err is nil and stdout is empty. The CPU time counts all of the daemon's
+// threads, so a hung main loop next to a busy helper thread also counts as
+// busy.
+func RunOVSAppctlBusyAware(procRoot string, pid, timeout int, args ...string) (stdout string, busy bool, err error) {
+	before, err := ReadProcStat(procRoot, pid)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to read the state of pid %d: %w", pid, err)
+	}
+	stdout, stderr, err := RunOVSAppctlWithTimeout(timeout, args...)
+	if err == nil {
+		return stdout, false, nil
+	}
+	if !IsCommandTimeout(err) {
+		return "", false, fmt.Errorf("%w, stderr: %q", err, stderr)
+	}
+	after, statErr := ReadProcStat(procRoot, pid)
+	switch {
+	case statErr != nil:
+		return "", false, fmt.Errorf("no answer within %d s, and pid %d is gone: %v", timeout, pid, statErr)
+	case after.StartTime != before.StartTime:
+		return "", false, fmt.Errorf("no answer within %d s, and pid %d is a new process", timeout, pid)
+	case after.Gone() || after.Stopped():
+		return "", false, fmt.Errorf("no answer within %d s, and pid %d is in state %s", timeout, pid, after.State)
+	}
+	used := after.CPUTime() - before.CPUTime()
+	needed := time.Duration(timeout) * time.Second * appctlBusyCPUPercent / 100
+	if used < needed {
+		return "", false, fmt.Errorf("no answer within %d s, and pid %d used only %s of CPU, less than the %s of a busy daemon",
+			timeout, pid, used, needed)
+	}
+	klog.Infof("ovs-appctl %s: no answer within %d s, but pid %d used %s of CPU (%.0f%% of the call), so it is busy",
+		strings.Join(args, " "), timeout, pid, used, 100*used.Seconds()/float64(timeout))
+	return "", true, nil
+}
+
 // RunOVNAppctlWithTimeout runs a command via ovn-appctl. If ovn-appctl is not present, then it
 // falls back to using ovs-appctl.
 func RunOVNAppctlWithTimeout(timeout int, args ...string) (string, string, error) {

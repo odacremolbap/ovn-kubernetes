@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -999,6 +1001,120 @@ func TestRunOVSAppctlWithTimeout(t *testing.T) {
 			mockKexecIface.AssertExpectations(t)
 		})
 	}
+}
+
+// TestRunOVSAppctlBusyAware checks when a timed-out appctl call counts as
+// busy: only when the target is the same process, neither stopped nor gone,
+// and used at least 30% of the timeout on CPU during the call.
+func TestRunOVSAppctlBusyAware(t *testing.T) {
+	const (
+		pid = 4242
+		cmd = "ovs-appctl --timeout=10 -t ovn-controller connection-status"
+	)
+	timeoutErr := kexec.New().Command("sh", "-c", "kill -ALRM $$").Run()
+	require.True(t, IsCommandTimeout(timeoutErr), "error: %v", timeoutErr)
+	// before is the process when the call starts: 50 + 20 ticks of CPU, started
+	// 1000 ticks after boot.
+	before := procStatLine(pid, "ovn-controller", "S", 50, 20, 1000)
+
+	tests := []struct {
+		desc   string
+		output string
+		err    error
+		stderr string
+		// after is the process when the call ends; "" removes it.
+		after      string
+		wantOutput string
+		wantBusy   bool
+		wantErrHas string
+	}{
+		{
+			desc:       "an answer passes through",
+			output:     "connected\n",
+			after:      before,
+			wantOutput: "connected",
+		},
+		{
+			desc:     "a timeout with 3 s of CPU in 10 s is busy",
+			err:      timeoutErr,
+			after:    procStatLine(pid, "ovn-controller", "R", 200, 170, 1000),
+			wantBusy: true,
+		},
+		{
+			desc:       "a timeout with 2.9 s of CPU is not",
+			err:        timeoutErr,
+			after:      procStatLine(pid, "ovn-controller", "R", 200, 160, 1000),
+			wantErrHas: "used only 2.9s of CPU, less than the 3s of a busy daemon",
+		},
+		{
+			desc:       "a stopped process is not busy",
+			err:        timeoutErr,
+			after:      procStatLine(pid, "ovn-controller", "T", 500, 20, 1000),
+			wantErrHas: "is in state T",
+		},
+		{
+			desc:       "a zombie is not busy",
+			err:        timeoutErr,
+			after:      procStatLine(pid, "ovn-controller", "Z", 500, 20, 1000),
+			wantErrHas: "is in state Z",
+		},
+		{
+			desc:       "a new process with the same pid is not busy",
+			err:        timeoutErr,
+			after:      procStatLine(pid, "ovn-controller", "R", 500, 20, 5000),
+			wantErrHas: "is a new process",
+		},
+		{
+			desc:       "a process that is gone is not busy",
+			err:        timeoutErr,
+			wantErrHas: "is gone",
+		},
+		{
+			desc:       "another error fails at once",
+			err:        fmt.Errorf("exit status 1"),
+			stderr:     "ovs-appctl: cannot connect to \"/var/run/ovn/ovn-controller.4242.ctl\" (Connection refused)",
+			after:      before,
+			wantErrHas: "Connection refused",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			procRoot := t.TempDir()
+			writeStatFile(t, procRoot, pid, before)
+			fexec := useFakeExec(t, []*ovntest.ExpectedCmd{{
+				Cmd:    cmd,
+				Output: tc.output,
+				Err:    tc.err,
+				Stderr: tc.stderr,
+				// The call ends with the process in its after state.
+				Action: func() error {
+					dir := filepath.Join(procRoot, strconv.Itoa(pid))
+					if tc.after == "" {
+						return os.RemoveAll(dir)
+					}
+					return os.WriteFile(filepath.Join(dir, "stat"), []byte(tc.after), 0o644)
+				},
+			}})
+
+			output, busy, err := RunOVSAppctlBusyAware(procRoot, pid, 10, "-t", "ovn-controller", "connection-status")
+			if tc.wantErrHas != "" {
+				require.ErrorContains(t, err, tc.wantErrHas)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantOutput, output)
+			assert.Equal(t, tc.wantBusy, busy)
+			assert.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+		})
+	}
+
+	t.Run("a missing process fails before the call", func(t *testing.T) {
+		fexec := useFakeExec(t, nil)
+		_, busy, err := RunOVSAppctlBusyAware(t.TempDir(), pid, 10, "-t", "ovn-controller", "connection-status")
+		require.ErrorIs(t, err, os.ErrNotExist)
+		assert.False(t, busy)
+		assert.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+	})
 }
 
 func TestRunOVNAppctlWithTimeout(t *testing.T) {

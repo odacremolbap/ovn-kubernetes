@@ -722,10 +722,14 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        # The probe makes two appctl calls to ovn-controller, which wait up to 12 s each
-        # while it recomputes logical flows, then two 5 s calls to OVS, so timeoutSeconds
-        # covers 34 s. failureThreshold 5 needs five failures in a row, about 5 minutes,
-        # before the pod turns NotReady, so a burst of node joins does not flap it.
+        # The probe calls ovn-controller's connection-status, then its lflow_run counter
+        # until that first reads above 0 for the process (cached in
+        # /var/run/ovn/ovn-controller.lflow-ready), then makes two 5 s calls to OVS. The
+        # ovn-controller calls wait up to 12 s each while it recomputes logical flows; a
+        # connection-status timeout passes as busy while ovn-controller keeps using CPU.
+        # timeoutSeconds covers the worst case, 34 s for a new process and 22 s after.
+        # failureThreshold 5 needs five failures in a row, about 5 minutes, before the
+        # pod turns NotReady, so a burst of node joins does not flap it.
         readinessProbe:
           exec:
             command: ["/usr/bin/ovn-kube-util", "readiness-probe", "-t", "ovn-controller"]
