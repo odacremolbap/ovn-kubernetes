@@ -386,10 +386,13 @@ const (
 	//   - an offset into the default and UDN join subnets and the transit subnet;
 	//   - for primary L2 UDNs, the index of a /31 (/127) pair at offset 2*ID in the
 	//     transit subnet, so that subnet needs 2*MaxNodeIDs+2 addresses.
-	// With the default /16 join and transit subnets, 8000 fits all of these.
+	// With the default /16 join and transit subnets, 12000 fits all of these.
+	// IDs 0 and 1 are reserved, so MaxNodeIDs-1 nodes fit: 11999. At 10003 nodes
+	// that leaves about 2000 IDs for replacement nodes that join before the nodes
+	// they replace are deleted and release their IDs.
 	// networkconnect still caps its own tunnel keys at 5000 nodes, so keep it off on
 	// clusters with node IDs above 5000.
-	MaxNodeIDs = 8000
+	MaxNodeIDs = 12000
 
 	// NodeInformerSyncTimeout replaces InformerSyncTimeout in every ovnkube process
 	// that does not run cluster-manager (the hybrid-overlay-node binary keeps
