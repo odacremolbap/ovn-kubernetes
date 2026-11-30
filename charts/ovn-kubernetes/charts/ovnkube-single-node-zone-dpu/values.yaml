@@ -32,6 +32,15 @@ ovnkubeSingleNodeZone:
 ovnkubeSingleNodeZoneNbdb:
   logging:
     level: "-vconsole:info -vfile:info"
+  # -- northd backoff cap in milliseconds, which nb-ovsdb writes to NB_Global
+  # options:northd-backoff-interval-ms when it starts. After each run northd waits
+  # min(last run, cap) before the next one, so while it recomputes back to back its
+  # CPU share falls from 100% to no lower than 50%, reached once the cap is at least
+  # the run time. The wait also delays every NB change on this DPU, new local pod
+  # ports included, by up to that long. 0 runs northd again at once; OVN recommends
+  # under 500. An integer (--set, not --set-string). Changing it rolls every
+  # ovnkube-node-dpu pod.
+  northdBackoffIntervalMs: 0
 
 ovnkubeSingleNodeZoneSbdb:
   logging:
