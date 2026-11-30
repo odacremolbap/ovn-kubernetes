@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/knftables"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	adminpolicybasedrouteclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/adminpolicybasedroute/v1/apis/clientset/versioned/fake"
@@ -2622,5 +2623,247 @@ func TestIsOVNControllerReady(t *testing.T) {
 				t.Fatalf("%s", fexec.ErrorDesc())
 			}
 		})
+	}
+}
+
+// remoteNodeIPsTest is a node controller for the remote-node-ips tests, with the
+// sets in a knftables.Fake.
+type remoteNodeIPsTest struct {
+	t       *testing.T
+	nft     *knftables.Fake
+	nc      *DefaultNodeNetworkController
+	handler *nodeEventHandler
+}
+
+func newRemoteNodeIPsTest(t *testing.T, localNodeName string) *remoteNodeIPsTest {
+	t.Helper()
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	t.Cleanup(func() { _ = config.PrepareTestConfig() })
+	config.IPv4Mode = true
+	config.IPv6Mode = false
+
+	nft := nodenft.SetFakeNFTablesHelper()
+	if err := setupRemoteNodeNFTSets(); err != nil {
+		t.Fatalf("failed to set up the remote node sets: %v", err)
+	}
+	stop := make(chan struct{})
+	wg := &sync.WaitGroup{}
+	t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+	nc := newDefaultNodeNetworkController(&CommonNodeNetworkControllerInfo{name: localNodeName}, stop, wg,
+		routemanager.NewController(), nil, nil)
+	nc.Gateway = &gateway{
+		openflowManager: &openflowManager{
+			defaultBridge: newOpenflowBridge(bridgeconfig.TestDefaultBridgeConfig()),
+			uplinkBridges: map[string]*openflowBridge{},
+		},
+	}
+	return &remoteNodeIPsTest{t: t, nft: nft, nc: nc, handler: &nodeEventHandler{objType: factory.NodeType, nc: nc}}
+}
+
+// remoteNodeIPsTestNode returns a node whose host-cidrs annotation holds ips as /24s.
+func remoteNodeIPsTestNode(name string, ips ...string) *corev1.Node {
+	cidrs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		cidrs = append(cidrs, fmt.Sprintf("%q", ip+"/24"))
+	}
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        name,
+		Annotations: map[string]string{util.OVNNodeHostCIDRs: "[" + strings.Join(cidrs, ",") + "]"},
+	}}
+}
+
+// setIPs returns the addresses in the IPv4 remote-node-ips set.
+func (rt *remoteNodeIPsTest) setIPs() map[string]bool {
+	rt.t.Helper()
+	elems, err := rt.nft.ListElements(context.TODO(), "set", types.NFTRemoteNodeIPsv4)
+	if err != nil {
+		rt.t.Fatalf("failed to list %s: %v", types.NFTRemoteNodeIPsv4, err)
+	}
+	ips := map[string]bool{}
+	for _, elem := range elems {
+		ips[elem.Key[0]] = true
+	}
+	return ips
+}
+
+// TestRemoteNodeIPsSkipUnchangedNodes checks that the per-node adds after
+// syncNodes, and later updates that leave a node's addresses alone, run no nft
+// transaction, while address changes and deletes still reach the sets.
+func TestRemoteNodeIPsSkipUnchangedNodes(t *testing.T) {
+	const (
+		localNodeName = "local-node"
+		numRemote     = 100
+	)
+	rt := newRemoteNodeIPsTest(t, localNodeName)
+	nft, nc, handler := rt.nft, rt.nc, rt.handler
+	expectNoTransaction := func(step string, last *knftables.Transaction) {
+		t.Helper()
+		if nft.LastTransaction != last {
+			t.Fatalf("%s: expected no nft transaction, got:\n%s", step, nft.LastTransaction)
+		}
+	}
+
+	remoteNodes := make([]*corev1.Node, 0, numRemote)
+	objs := []interface{}{remoteNodeIPsTestNode(localNodeName, "10.0.0.1")}
+	for i := range numRemote {
+		node := remoteNodeIPsTestNode(fmt.Sprintf("remote-%d", i), fmt.Sprintf("10.1.%d.%d", i/250, i%250+1))
+		remoteNodes = append(remoteNodes, node)
+		objs = append(objs, node)
+	}
+
+	if err := nc.syncNodes(objs); err != nil {
+		t.Fatalf("syncNodes failed: %v", err)
+	}
+	if got := len(rt.setIPs()); got != numRemote {
+		t.Fatalf("expected syncNodes to write %d remote node addresses, got %d", numRemote, got)
+	}
+
+	afterSync := nft.LastTransaction
+	for _, obj := range objs {
+		if err := handler.AddResource(context.TODO(), obj, false); err != nil {
+			t.Fatalf("initial add failed: %v", err)
+		}
+	}
+	expectNoTransaction("initial adds after syncNodes", afterSync)
+
+	annotated := remoteNodes[0].DeepCopy()
+	annotated.Annotations["example.com/other"] = "changed"
+	if err := handler.UpdateResource(context.TODO(), remoteNodes[0], annotated, false); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	expectNoTransaction("an update that keeps the addresses", afterSync)
+
+	moved := remoteNodeIPsTestNode(remoteNodes[1].Name, "10.1.9.9")
+	if err := handler.UpdateResource(context.TODO(), remoteNodes[1], moved, false); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if tx := nft.LastTransaction; tx.NumOperations() != 1 || !strings.Contains(tx.String(), "10.1.9.9") {
+		t.Fatalf("expected the address change to add only the new address, got:\n%s", tx)
+	}
+	if ips := rt.setIPs(); ips["10.1.0.2"] || !ips["10.1.9.9"] || len(ips) != numRemote {
+		t.Fatalf("expected 10.1.0.2 replaced by 10.1.9.9 among %d addresses, got %v", numRemote, ips)
+	}
+
+	// A replacement node holds the address of a node that is not deleted yet.
+	shared := remoteNodes[2].Annotations[util.OVNNodeHostCIDRs]
+	replacement := remoteNodeIPsTestNode("replacement")
+	replacement.Annotations[util.OVNNodeHostCIDRs] = shared
+	if err := handler.AddResource(context.TODO(), replacement, false); err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	beforeDelete := nft.LastTransaction
+	nc.deleteNode(remoteNodes[2])
+	expectNoTransaction("deleting a node whose address another node holds", beforeDelete)
+	if !rt.setIPs()["10.1.0.3"] {
+		t.Fatal("expected the shared address 10.1.0.3 to stay while the replacement node holds it")
+	}
+	nc.deleteNode(replacement)
+	if rt.setIPs()["10.1.0.3"] {
+		t.Fatal("expected 10.1.0.3 to be removed with the last node that holds it")
+	}
+
+	beforeReAdd := nft.LastTransaction
+	if err := handler.AddResource(context.TODO(), remoteNodes[2], false); err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	if nft.LastTransaction == beforeReAdd || !rt.setIPs()["10.1.0.3"] {
+		t.Fatal("expected a node added again after its delete to be written again")
+	}
+}
+
+// deleteRemoteNodeIPv4Set removes the IPv4 remote-node-ips set, so that every
+// later nft write that touches it fails until setupRemoteNodeNFTSets runs again.
+func (rt *remoteNodeIPsTest) deleteRemoteNodeIPv4Set() {
+	rt.t.Helper()
+	tx := rt.nft.NewTransaction()
+	tx.Delete(&knftables.Set{Name: types.NFTRemoteNodeIPsv4})
+	if err := rt.nft.Run(context.TODO(), tx); err != nil {
+		rt.t.Fatalf("failed to delete %s: %v", types.NFTRemoteNodeIPsv4, err)
+	}
+}
+
+// TestRemoteNodeIPsFailedWritesAreForgotten checks that a node whose nft add or
+// remove failed loses its record, so that its next event writes its addresses
+// again instead of being skipped as unchanged.
+func TestRemoteNodeIPsFailedWritesAreForgotten(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// update is the node after the update that fails: with an added
+		// address the add fails, with a replaced address the remove does.
+		update *corev1.Node
+	}{
+		{name: "failed add", update: remoteNodeIPsTestNode("remote", "10.1.0.1", "10.1.0.2")},
+		{name: "failed remove", update: remoteNodeIPsTestNode("remote", "10.1.0.2")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newRemoteNodeIPsTest(t, "local-node")
+			node := remoteNodeIPsTestNode("remote", "10.1.0.1")
+			if err := rt.nc.syncNodes([]interface{}{node}); err != nil {
+				t.Fatalf("syncNodes failed: %v", err)
+			}
+
+			rt.deleteRemoteNodeIPv4Set()
+			if err := rt.handler.UpdateResource(context.TODO(), node, tc.update, false); err == nil {
+				t.Fatal("expected the update to fail without the nft set")
+			}
+			if written, ok := rt.nc.remoteNodeIPs[node.Name]; ok {
+				t.Fatalf("expected the node's record to be dropped after the failed write, got %v", written)
+			}
+
+			// The recreated set is empty. The node, sent again with the
+			// addresses it had before the failure, must be written, not skipped.
+			if err := setupRemoteNodeNFTSets(); err != nil {
+				t.Fatalf("failed to set up the remote node sets: %v", err)
+			}
+			before := rt.nft.LastTransaction
+			if err := rt.handler.AddResource(context.TODO(), node, false); err != nil {
+				t.Fatalf("add failed: %v", err)
+			}
+			if tx := rt.nft.LastTransaction; tx == before || tx.NumOperations() != 1 {
+				t.Fatalf("expected one nft transaction with one operation, got:\n%s", tx)
+			}
+			if ips := rt.setIPs(); len(ips) != 1 || !ips["10.1.0.1"] {
+				t.Fatalf("expected only 10.1.0.1 in the set, got %v", ips)
+			}
+		})
+	}
+}
+
+// TestRemoteNodeIPsUnparsableDeletedNode checks that deleting a node whose last
+// host-cidrs annotation does not parse removes the addresses recorded for it,
+// so that its record cannot keep an address in the sets for a later node.
+func TestRemoteNodeIPsUnparsableDeletedNode(t *testing.T) {
+	rt := newRemoteNodeIPsTest(t, "local-node")
+	node := remoteNodeIPsTestNode("old", "10.1.0.1")
+	if err := rt.nc.syncNodes([]interface{}{node}); err != nil {
+		t.Fatalf("syncNodes failed: %v", err)
+	}
+	broken := node.DeepCopy()
+	broken.Annotations[util.OVNNodeHostCIDRs] = "not-json"
+	if err := rt.handler.UpdateResource(context.TODO(), node, broken, false); err == nil {
+		t.Fatal("expected the update with an annotation that does not parse to fail")
+	}
+
+	rt.nc.deleteNode(broken)
+	if written, ok := rt.nc.remoteNodeIPs[node.Name]; ok {
+		t.Fatalf("expected the deleted node's record to be dropped, got %v", written)
+	}
+	if rt.setIPs()["10.1.0.1"] {
+		t.Fatal("expected 10.1.0.1 to be removed with the deleted node")
+	}
+
+	// A new node gets the same address, as a cloud may hand it out again.
+	reused := remoteNodeIPsTestNode("new", "10.1.0.1")
+	if err := rt.handler.AddResource(context.TODO(), reused, false); err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	rt.nc.deleteNode(reused)
+	if rt.setIPs()["10.1.0.1"] {
+		t.Fatal("expected 10.1.0.1 to be removed with the last node that holds it")
 	}
 }

@@ -140,6 +140,12 @@ type DefaultNodeNetworkController struct {
 	// retry framework for nodes, used for updating routes/nftables rules for node PMTUD guarding
 	retryNodes *retry.RetryFramework
 
+	// remoteNodeIPs records, for each remote node, the addresses this controller
+	// has written to the remote-node-ips nftables sets. remoteNodeIPsMutex
+	// serializes every change to those sets with the record; see addRemoteNodeIPs.
+	remoteNodeIPsMutex sync.Mutex
+	remoteNodeIPs      map[string]sets.Set[string]
+
 	dpuNodeLeaseManager *dpulease.Manager
 
 	apbExternalRouteNodeController *apbroute.ExternalGatewayNodeController
@@ -165,7 +171,8 @@ func newDefaultNodeNetworkController(cnnci *CommonNodeNetworkControllerInfo, sto
 			wg:                              wg,
 			ovsClient:                       ovsClient,
 		},
-		routeManager: routeManager,
+		routeManager:  routeManager,
+		remoteNodeIPs: map[string]sets.Set[string]{},
 	}
 	if util.IsNetworkSegmentationSupportEnabled() && (config.IsModeDPUHost() || config.IsModeFull()) {
 		c.udnHostIsolationManager = NewUDNHostIsolationManager(config.IPv4Mode, config.IPv6Mode,
@@ -1401,8 +1408,8 @@ func (nc *DefaultNodeNetworkController) addOrUpdateNode(node *corev1.Node) error
 			})
 		}
 	}
-	if (config.IsModeDPUHost() || config.IsModeFull()) && len(nftElems) > 0 {
-		if err := nodenft.AddObjects(nftElems); err != nil {
+	if (config.IsModeDPUHost() || config.IsModeFull()) && node.Name != nc.name {
+		if err := nc.addRemoteNodeIPs(node.Name, nftElems, sets.New(addrs...)); err != nil {
 			return fmt.Errorf("unable to update NFT elements for node %q, error: %w", node.Name, err)
 		}
 	}
@@ -1411,6 +1418,96 @@ func (nc *DefaultNodeNetworkController) addOrUpdateNode(node *corev1.Node) error
 	gw.openflowManager.updateBridgePMTUDFlowCache(getPMTUDKey(node.Name), addrs)
 
 	return nil
+}
+
+// addRemoteNodeIPs adds a remote node's addresses (nftElems, also given as ips)
+// to the remote-node-ips sets unless they are already there.
+//
+// When the node watch starts, syncNodes writes the addresses of every remote
+// node in one nft transaction, and then the initial add of each node comes
+// here. One more transaction per node would repeat that work node by node,
+// serialized by the nftables helper's lock and before the CNI server starts,
+// which takes minutes on clusters with thousands of nodes. Any annotation change
+// of a remote node also comes here. So the addresses written for each node are
+// recorded, and a node whose addresses match the record is skipped.
+func (nc *DefaultNodeNetworkController) addRemoteNodeIPs(nodeName string, nftElems []knftables.Object, ips sets.Set[string]) error {
+	nc.remoteNodeIPsMutex.Lock()
+	defer nc.remoteNodeIPsMutex.Unlock()
+	if written, ok := nc.remoteNodeIPs[nodeName]; ok && written.Equal(ips) {
+		return nil
+	}
+	if len(nftElems) > 0 {
+		if err := nodenft.AddObjects(nftElems); err != nil {
+			// Forget the node so that its next add or update writes it again.
+			delete(nc.remoteNodeIPs, nodeName)
+			return err
+		}
+	}
+	nc.remoteNodeIPs[nodeName] = ips
+	return nil
+}
+
+// removeRemoteNodeIPs removes addresses of a remote node from the remote-node-ips
+// sets, when the node is deleted or the addresses leave it.
+//
+// Two Node objects can hold the same address for a while, for example when a
+// cloud gives a new instance the private address of one whose Node object is
+// not deleted yet. An address that another remote node still holds stays in
+// the sets: addRemoteNodeIPs would not add it back for that node, because the
+// node's addresses look unchanged to it.
+func (nc *DefaultNodeNetworkController) removeRemoteNodeIPs(nodeName string, nodeIPs []net.IP, nodeDeleted bool) error {
+	nc.remoteNodeIPsMutex.Lock()
+	defer nc.remoteNodeIPsMutex.Unlock()
+	return nc.removeRemoteNodeIPsLocked(nodeName, nodeIPs, nodeDeleted)
+}
+
+// forgetRemoteNode handles the delete of a remote node whose addresses cannot be read
+// from the deleted object, because its last host-cidrs annotation does not parse. It
+// removes the addresses recorded for the node instead, and the record. A record left
+// behind would keep counting as a holder of those addresses: if a live node later held
+// one of them and was deleted, the address would stay in the sets until a restart.
+func (nc *DefaultNodeNetworkController) forgetRemoteNode(nodeName string) error {
+	nc.remoteNodeIPsMutex.Lock()
+	defer nc.remoteNodeIPsMutex.Unlock()
+	written := nc.remoteNodeIPs[nodeName]
+	nodeIPs := make([]net.IP, 0, written.Len())
+	for _, ip := range sets.List(written) {
+		nodeIPs = append(nodeIPs, net.ParseIP(ip))
+	}
+	return nc.removeRemoteNodeIPsLocked(nodeName, nodeIPs, true)
+}
+
+// removeRemoteNodeIPsLocked must be called with remoteNodeIPsMutex held.
+func (nc *DefaultNodeNetworkController) removeRemoteNodeIPsLocked(nodeName string, nodeIPs []net.IP, nodeDeleted bool) error {
+	if nodeDeleted {
+		delete(nc.remoteNodeIPs, nodeName)
+	}
+	ipsToRemove := make([]net.IP, 0, len(nodeIPs))
+	for _, ip := range nodeIPs {
+		if !nc.remoteNodeIPHeldByOtherNode(nodeName, ip.String()) {
+			ipsToRemove = append(ipsToRemove, ip)
+		}
+	}
+	if err := removePMTUDNodeNFTRules(ipsToRemove); err != nil {
+		delete(nc.remoteNodeIPs, nodeName)
+		return err
+	}
+	if written, ok := nc.remoteNodeIPs[nodeName]; ok {
+		for _, ip := range nodeIPs {
+			written.Delete(ip.String())
+		}
+	}
+	return nil
+}
+
+// remoteNodeIPHeldByOtherNode must be called with remoteNodeIPsMutex held.
+func (nc *DefaultNodeNetworkController) remoteNodeIPHeldByOtherNode(nodeName, ip string) bool {
+	for name, ips := range nc.remoteNodeIPs {
+		if name != nodeName && ips.Has(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func removePMTUDNodeNFTRules(nodeIPs []net.IP) error {
@@ -1460,7 +1557,10 @@ func (nc *DefaultNodeNetworkController) deleteNode(node *corev1.Node) {
 	// Use GetNodeAddresses to get node IPs
 	ipsv4, ipsv6, err := util.GetNodeAddresses(config.IPv4Mode, config.IPv6Mode, node)
 	if err != nil {
-		klog.Errorf("Failed to get node addresses for node %q: %v", node.Name, err)
+		klog.Errorf("Failed to get node addresses for node %q, removing the addresses recorded for it: %v", node.Name, err)
+		if err := nc.forgetRemoteNode(node.Name); err != nil {
+			klog.Errorf("Failed to delete nftables rules for PMTUD blocking for node %q: %v", node.Name, err)
+		}
 		return
 	}
 
@@ -1469,7 +1569,7 @@ func (nc *DefaultNodeNetworkController) deleteNode(node *corev1.Node) {
 	ipsToRemove = append(ipsToRemove, ipsv6...)
 
 	klog.Infof("Deleting NFT elements for node: %s", node.Name)
-	if err := removePMTUDNodeNFTRules(ipsToRemove); err != nil {
+	if err := nc.removeRemoteNodeIPs(node.Name, ipsToRemove, true); err != nil {
 		klog.Errorf("Failed to delete nftables rules for PMTUD blocking for node %q: %v", node.Name, err)
 	}
 }
@@ -1492,6 +1592,9 @@ func (nc *DefaultNodeNetworkController) syncNodes(objs []interface{}) error {
 
 	klog.Infof("Starting node controller node sync")
 	start := time.Now()
+	nc.remoteNodeIPsMutex.Lock()
+	defer nc.remoteNodeIPsMutex.Unlock()
+	written := make(map[string]sets.Set[string], len(objs))
 	for _, obj := range objs {
 		node, ok := obj.(*corev1.Node)
 		if !ok {
@@ -1509,12 +1612,14 @@ func (nc *DefaultNodeNetworkController) syncNodes(objs []interface{}) error {
 			continue
 		}
 
+		nodeIPs := sets.New[string]()
 		// Process IPv4 addresses
 		for _, nodeIP := range ipsv4 {
 			keepNFTSetElems = append(keepNFTSetElems, &knftables.Element{
 				Set: types.NFTRemoteNodeIPsv4,
 				Key: []string{nodeIP.String()},
 			})
+			nodeIPs.Insert(nodeIP.String())
 		}
 
 		// Process IPv6 addresses
@@ -1523,11 +1628,15 @@ func (nc *DefaultNodeNetworkController) syncNodes(objs []interface{}) error {
 				Set: types.NFTRemoteNodeIPsv6,
 				Key: []string{nodeIP.String()},
 			})
+			nodeIPs.Insert(nodeIP.String())
 		}
+		written[node.Name] = nodeIPs
 	}
 	err := nodenft.SyncObjects(nodeIPSets, keepNFTSetElems)
 	if err != nil {
 		err = fmt.Errorf("unable to sync nftables rules for nodes: %w", err)
+	} else {
+		nc.remoteNodeIPs = written
 	}
 
 	klog.Infof("Node controller node sync done. Time taken: %s", time.Since(start))
