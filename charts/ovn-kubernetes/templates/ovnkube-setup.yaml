@@ -70,9 +70,21 @@ data:
     kubelet-cgroup-path = {{ $kubeletCgroupPath }}
 {{- end }}
 {{- end }}
-{{- if .Values.global.enableTracing }}
+{{- /* A missing key keeps today's flooding; only an explicit false turns it off. */}}
+{{- $transitRemoteFlood := ternary .Values.global.transitSwitchRemoteFlood true (hasKey .Values.global "transitSwitchRemoteFlood") }}
+{{- if and (not $transitRemoteFlood) .Values.global.enableMulticast }}
+{{- fail "global.transitSwitchRemoteFlood=false stops multicast between nodes; it needs global.enableMulticast=false" }}
+{{- end }}
+{{- if or .Values.global.enableTracing (not $transitRemoteFlood) }}
     [ovnkubernetesfeature]
+{{- if .Values.global.enableTracing }}
     enable-tracing=true
+{{- end }}
+{{- if not $transitRemoteFlood }}
+    transit-remote-flood=false
+{{- end }}
+{{- end }}
+{{- if .Values.global.enableTracing }}
 
     [tracing]
     endpoint={{ .Values.global.tracing.endpoint }}

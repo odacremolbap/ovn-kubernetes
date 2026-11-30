@@ -18,4 +18,7 @@ const (
 	// GatewayMTU can be used by LogicalRouterPort to specify the MTU for the gateway port.
 	// If set, logical flows will be added to router pipeline to check packet length.
 	GatewayMTU = "gateway_mtu"
+	// ReceiveMulticast can be used by LogicalSwitchPort. "false" keeps the port out of the
+	// switch's flood and unknown-unicast multicast groups. OVN before 26.03 ignores it.
+	ReceiveMulticast = "receive_multicast"
 )

@@ -6,6 +6,7 @@ package zoneinterconnect
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -531,6 +533,7 @@ func (zic *ZoneInterconnectHandler) createRemoteZoneNodeResources(node *corev1.N
 		libovsdbops.RequestedTnlKey:  strconv.Itoa(nodeID),
 		libovsdbops.RequestedChassis: chassisID,
 	}
+	setRemotePortFlood(lspOptions)
 	// Store the node name in the external_ids column for book keeping
 	externalIDs := map[string]string{
 		"node": node.Name,
@@ -548,6 +551,111 @@ func (zic *ZoneInterconnectHandler) createRemoteZoneNodeResources(node *corev1.N
 	// Cleanup the logical router port connecting to the transit switch for the remote node (if present)
 	// Cleanup would be required when a local zone node moves to a remote zone.
 	return zic.cleanupNodeClusterRouterPort(node.Name)
+}
+
+// setRemotePortFlood sets options:receive_multicast=false on a remote node's transit switch
+// port when transit-remote-flood is off, and removes the key when it is on.
+//
+// Every enabled port of a switch is a member of its _MC_flood group by default, and every
+// such port that is not a router port also of _MC_flood_l2, so each remote port is in both.
+// ovn-controller turns each group into one flow with a tunnel output per remote chassis
+// (table 54 on OVN 26.09, 44 on 26.03). Past about 680 remote nodes that flow exceeds the
+// 64 KB OpenFlow message limit and OVS rejects it on every recompute, and every node join
+// also rewrites both SB Multicast_Group rows. Unicast between the cluster routers does not
+// use these groups: each router port resolves the others from the remote ports' addresses.
+func setRemotePortFlood(options map[string]string) {
+	if config.OVNKubernetesFeature.TransitRemoteFlood {
+		delete(options, libovsdbops.ReceiveMulticast)
+		return
+	}
+	options[libovsdbops.ReceiveMulticast] = "false"
+}
+
+// SyncRemotePortFlood brings options:receive_multicast of every remote node port on the
+// transit switch in line with transit-remote-flood, in one transaction. Each remote node add
+// rewrites its own port anyway, but the controller adds remote nodes one at a time after
+// startup; running this first applies a changed setting to every port at once. Ports that
+// already match are not written.
+func (zic *ZoneInterconnectHandler) SyncRemotePortFlood() error {
+	ts, err := libovsdbops.GetLogicalSwitch(zic.nbClient, &nbdb.LogicalSwitch{Name: zic.networkTransitSwitchName})
+	if err != nil {
+		if errors.Is(err, libovsdbclient.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to get transit switch %s: %w", zic.networkTransitSwitchName, err)
+	}
+
+	var lsps []*nbdb.LogicalSwitchPort
+	for _, portUUID := range ts.Ports {
+		lsp, err := libovsdbops.GetLogicalSwitchPort(zic.nbClient, &nbdb.LogicalSwitchPort{UUID: portUUID})
+		if err != nil {
+			continue
+		}
+		if lsp.Type != lportTypeRemote || lsp.ExternalIDs["node"] == "" {
+			continue
+		}
+		options := maps.Clone(lsp.Options)
+		if options == nil {
+			options = map[string]string{}
+		}
+		setRemotePortFlood(options)
+		if maps.Equal(options, lsp.Options) {
+			continue
+		}
+		lsps = append(lsps, &nbdb.LogicalSwitchPort{UUID: lsp.UUID, Name: lsp.Name, Options: options})
+	}
+	if len(lsps) == 0 {
+		return nil
+	}
+
+	ops, err := libovsdbops.UpdateLogicalSwitchPortsOnSwitchWithCustomFieldsOps(zic.nbClient, nil, ts,
+		[]libovsdbops.ModelUpdateField{libovsdbops.LogicalSwitchPortOptions}, lsps...)
+	if err != nil {
+		return fmt.Errorf("failed to build the receive_multicast update of %d remote ports on %s: %w",
+			len(lsps), zic.networkTransitSwitchName, err)
+	}
+	if _, err := libovsdbops.TransactAndCheck(zic.nbClient, ops); err != nil {
+		klog.V(5).Infof("Full error of the receive_multicast update on %s: %v", zic.networkTransitSwitchName, err)
+		return fmt.Errorf("failed to update receive_multicast on %d remote ports on %s: %w",
+			len(lsps), zic.networkTransitSwitchName, briefError{err: err})
+	}
+	klog.Infof("Set transit-remote-flood=%t on %d remote ports of %s",
+		config.OVNKubernetesFeature.TransitRemoteFlood, len(lsps), zic.networkTransitSwitchName)
+	return nil
+}
+
+// maxBriefErrorLen bounds the text of a briefError.
+const maxBriefErrorLen = 1024
+
+// briefError prints err when its text is short, and otherwise only the innermost error of
+// its chain, cut to maxBriefErrorLen bytes. It still unwraps to err. TransactAndCheck puts
+// every operation and result of a transaction into its error, so the error of a write that
+// covers thousands of remote nodes runs to hundreds of KB or more, which log pipelines split
+// or truncate. Callers log the full text at V(5), the level at which TransactAndCheck also
+// logs the operations it sends.
+type briefError struct {
+	err error
+}
+
+func (e briefError) Error() string {
+	msg := e.err.Error()
+	if len(msg) <= maxBriefErrorLen {
+		return msg
+	}
+	fullLen := len(msg)
+	inner := e.err
+	for next := errors.Unwrap(inner); next != nil; next = errors.Unwrap(inner) {
+		inner = next
+	}
+	msg = inner.Error()
+	if len(msg) > maxBriefErrorLen {
+		msg = msg[:maxBriefErrorLen] + "..."
+	}
+	return fmt.Sprintf("%s (innermost error of a %d byte error)", msg, fullLen)
+}
+
+func (e briefError) Unwrap() error {
+	return e.err
 }
 
 func (zic *ZoneInterconnectHandler) addNodeLogicalSwitchPort(logicalSwitchName, portName, portType string, addresses []string, options, externalIDs map[string]string) error {

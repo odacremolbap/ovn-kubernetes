@@ -192,6 +192,7 @@ var (
 		IstioAmbientSNATIPv4:            "169.254.7.127",
 		AdvertisedUDNIsolationMode:      AdvertisedUDNIsolationModeStrict,
 		UDNDeletionGracePeriod:          120 * time.Second,
+		TransitRemoteFlood:              true,
 	}
 
 	// Tracing holds OpenTelemetry tracing configuration.
@@ -671,6 +672,11 @@ type OVNKubernetesFeatureConfig struct {
 	UDNDeletionGracePeriod time.Duration `gcfg:"udn-deletion-grace-period"`
 	// EnableTracing enables OpenTelemetry tracing support.
 	EnableTracing bool `gcfg:"enable-tracing"`
+	// TransitRemoteFlood keeps the transit switch ports of remote nodes in OVN's flood
+	// groups. When false, those ports get options:receive_multicast=false, so broadcast,
+	// unknown unicast and multicast on the transit switch no longer reach other nodes.
+	// Turning it off needs OVN 26.03.3 or later, or any 26.09.
+	TransitRemoteFlood bool `gcfg:"transit-remote-flood"`
 }
 
 // Supported values for TracingConfig.PropagatedContextMode. They are defined
@@ -1668,6 +1674,14 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Enable OpenTelemetry tracing with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableTracing,
 		Value:       OVNKubernetesFeature.EnableTracing,
+	},
+	&cli.BoolFlag{
+		Name: "transit-remote-flood",
+		Usage: "Keep the transit switch ports of remote nodes in OVN's flood groups. Set false to add " +
+			"options:receive_multicast=false to those ports, which stops cross-node broadcast and multicast " +
+			"on the transit switch. False needs OVN 26.03.3 or later, or any 26.09.",
+		Destination: &cliConfig.OVNKubernetesFeature.TransitRemoteFlood,
+		Value:       OVNKubernetesFeature.TransitRemoteFlood,
 	},
 }
 

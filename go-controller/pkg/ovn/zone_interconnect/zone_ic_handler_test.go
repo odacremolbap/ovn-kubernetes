@@ -245,6 +245,31 @@ func checkInterconnectResources(zone string, netName string, nbClient libovsdbcl
 	return nil
 }
 
+func transitSwitchPortOptions(nbClient libovsdbclient.Client, netName, nodeName string) map[string]string {
+	lsp, err := libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{
+		Name: getNetworkScopedName(netName, types.TransitSwitchToRouterPrefix+nodeName),
+	})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return lsp.Options
+}
+
+var _ = ginkgo.Describe("briefError", func() {
+	ginkgo.It("prints a short error whole and a long one as its innermost error", func() {
+		inner := fmt.Errorf("constraint violation: duplicate encap")
+		short := fmt.Errorf("failed to write: %w", inner)
+		gomega.Expect(briefError{err: short}).To(gomega.MatchError(short.Error()))
+
+		// 2000 digits stand for the operations that TransactAndCheck prints.
+		long := fmt.Errorf("error in transact with ops %02000d: %w", 0, inner)
+		gomega.Expect(briefError{err: long}).To(gomega.MatchError(fmt.Sprintf(
+			"constraint violation: duplicate encap (innermost error of a %d byte error)", len(long.Error()))))
+		gomega.Expect(briefError{err: long}).To(gomega.MatchError(inner))
+
+		huge := fmt.Errorf("%03000d", 0)
+		gomega.Expect(briefError{err: huge}.Error()).To(gomega.HavePrefix(fmt.Sprintf("%0*d...", maxBriefErrorLen, 0)))
+	})
+})
+
 var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 	var (
 		app                *cli.App
@@ -559,6 +584,132 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 				err = checkInterconnectResources("node1", types.DefaultNetworkName, libovsdbOvnNBClient, testNodesRouteInfo, &testNode1, &testNode2)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
+				return nil
+			}
+
+			err := app.Run([]string{
+				app.Name,
+				"-cluster-subnets=" + clusterCIDR,
+				"-init-cluster-manager",
+				"-zone-join-switch-subnets=" + joinSubnetCIDR,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		})
+
+		ginkgo.DescribeTable("sets receive_multicast=false only on remote ports, and only with transit-remote-flood off",
+			func(remoteFlood bool) {
+				app.Action = func(ctx *cli.Context) error {
+					dbSetup := libovsdbtest.TestSetup{
+						NBData: initialNBDB,
+						SBData: initialSBDB,
+					}
+
+					_, err := config.InitConfig(ctx, nil, nil)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					gomega.Expect(config.OVNKubernetesFeature.TransitRemoteFlood).To(gomega.Equal(remoteFlood))
+
+					var libovsdbOvnNBClient, libovsdbOvnSBClient libovsdbclient.Client
+					libovsdbOvnNBClient, libovsdbOvnSBClient, libovsdbCleanup, err = libovsdbtest.NewNBSBTestHarness(dbSetup)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+					err = createTransitSwitchPortBindings(libovsdbOvnSBClient, types.DefaultNetworkName, &testNode1, &testNode2, &testNode3)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+					zoneICHandler := NewZoneInterconnectHandler(&util.DefaultNetInfo{}, libovsdbOvnNBClient, libovsdbOvnSBClient, nil)
+					err = invokeICHandlerAddNodeFunction("node1", zoneICHandler, &testNode1, &testNode2, &testNode3)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					err = checkInterconnectResources("node1", types.DefaultNetworkName, libovsdbOvnNBClient, testNodesRouteInfo, &testNode1, &testNode2, &testNode3)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+					// node1 is the local node: its port is a router port and keeps flooding.
+					gomega.Expect(transitSwitchPortOptions(libovsdbOvnNBClient, types.DefaultNetworkName, "node1")).
+						NotTo(gomega.HaveKey(libovsdbops.ReceiveMulticast))
+					for _, remote := range []string{"node2", "node3"} {
+						options := transitSwitchPortOptions(libovsdbOvnNBClient, types.DefaultNetworkName, remote)
+						gomega.Expect(options).To(gomega.HaveKey(libovsdbops.RequestedTnlKey))
+						gomega.Expect(options).To(gomega.HaveKey(libovsdbops.RequestedChassis))
+						if remoteFlood {
+							gomega.Expect(options).NotTo(gomega.HaveKey(libovsdbops.ReceiveMulticast))
+						} else {
+							gomega.Expect(options).To(gomega.HaveKeyWithValue(libovsdbops.ReceiveMulticast, "false"))
+						}
+					}
+					return nil
+				}
+
+				err := app.Run([]string{
+					app.Name,
+					"-cluster-subnets=" + clusterCIDR,
+					"-init-cluster-manager",
+					"-zone-join-switch-subnets=" + joinSubnetCIDR,
+					fmt.Sprintf("-transit-remote-flood=%t", remoteFlood),
+				})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			},
+			ginkgo.Entry("on, the default", true),
+			ginkgo.Entry("off", false),
+		)
+
+		ginkgo.It("applies a changed transit-remote-flood to existing remote ports", func() {
+			app.Action = func(ctx *cli.Context) error {
+				dbSetup := libovsdbtest.TestSetup{
+					NBData: initialNBDB,
+					SBData: initialSBDB,
+				}
+
+				_, err := config.InitConfig(ctx, nil, nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(config.OVNKubernetesFeature.TransitRemoteFlood).To(gomega.BeTrue())
+
+				var libovsdbOvnNBClient, libovsdbOvnSBClient libovsdbclient.Client
+				libovsdbOvnNBClient, libovsdbOvnSBClient, libovsdbCleanup, err = libovsdbtest.NewNBSBTestHarness(dbSetup)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+				err = createTransitSwitchPortBindings(libovsdbOvnSBClient, types.DefaultNetworkName, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+				recorder := libovsdbtest.NewRecordingClient(libovsdbOvnNBClient)
+				zoneICHandler := NewZoneInterconnectHandler(&util.DefaultNetInfo{}, recorder, libovsdbOvnSBClient, nil)
+				err = invokeICHandlerAddNodeFunction("node1", zoneICHandler, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+				ginkgo.By("syncing with the setting unchanged, which writes nothing")
+				recorder.Transactions = nil
+				gomega.Expect(zoneICHandler.SyncRemotePortFlood()).To(gomega.Succeed())
+				gomega.Expect(recorder.Transactions).To(gomega.BeEmpty())
+
+				ginkgo.By("turning flooding off: a re-added node gets the option at once")
+				config.OVNKubernetesFeature.TransitRemoteFlood = false
+				gomega.Expect(zoneICHandler.AddRemoteZoneNode(&testNode2)).To(gomega.Succeed())
+				gomega.Expect(transitSwitchPortOptions(libovsdbOvnNBClient, types.DefaultNetworkName, "node2")).
+					To(gomega.HaveKeyWithValue(libovsdbops.ReceiveMulticast, "false"))
+				gomega.Expect(transitSwitchPortOptions(libovsdbOvnNBClient, types.DefaultNetworkName, "node3")).
+					NotTo(gomega.HaveKey(libovsdbops.ReceiveMulticast))
+
+				ginkgo.By("syncing writes only the remote port that still differs, in one transaction")
+				recorder.Transactions = nil
+				gomega.Expect(zoneICHandler.SyncRemotePortFlood()).To(gomega.Succeed())
+				gomega.Expect(recorder.Transactions).To(gomega.HaveLen(1))
+				gomega.Expect(transitSwitchPortOptions(libovsdbOvnNBClient, types.DefaultNetworkName, "node3")).
+					To(gomega.HaveKeyWithValue(libovsdbops.ReceiveMulticast, "false"))
+				gomega.Expect(transitSwitchPortOptions(libovsdbOvnNBClient, types.DefaultNetworkName, "node1")).
+					NotTo(gomega.HaveKey(libovsdbops.ReceiveMulticast))
+				recorder.Transactions = nil
+				gomega.Expect(zoneICHandler.SyncRemotePortFlood()).To(gomega.Succeed())
+				gomega.Expect(recorder.Transactions).To(gomega.BeEmpty())
+
+				ginkgo.By("turning flooding back on removes the option and keeps the other options")
+				config.OVNKubernetesFeature.TransitRemoteFlood = true
+				gomega.Expect(zoneICHandler.SyncRemotePortFlood()).To(gomega.Succeed())
+				gomega.Expect(recorder.Transactions).To(gomega.HaveLen(1))
+				for _, remote := range []string{"node2", "node3"} {
+					options := transitSwitchPortOptions(libovsdbOvnNBClient, types.DefaultNetworkName, remote)
+					gomega.Expect(options).NotTo(gomega.HaveKey(libovsdbops.ReceiveMulticast))
+					gomega.Expect(options).To(gomega.HaveKey(libovsdbops.RequestedTnlKey))
+					gomega.Expect(options).To(gomega.HaveKey(libovsdbops.RequestedChassis))
+				}
+				err = checkInterconnectResources("node1", types.DefaultNetworkName, libovsdbOvnNBClient, testNodesRouteInfo, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				return nil
 			}
 
