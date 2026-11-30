@@ -488,6 +488,15 @@ false
 			<td>namespace where all the OVN K8s components' resources must be deployed</td>
 		</tr>
 		<tr>
+			<td>global.podInformerSkipHostNetwork</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>ovnkube-controller, and ovnkube-node in the same process, list and watch only pods with spec.hostNetwork=false, so status changes of host-network pods such as ovnkube-node itself no longer reach every node. NetworkPolicy podSelector peers and AdminPolicyBasedExternalRoute gateway pods then never match host-network pods. Cluster-manager still watches every pod. ovnkube refuses to start if healthz-bind-address is also set.</td>
+		</tr>
+		<tr>
 			<td>global.routingTableIDStart</td>
 			<td>int</td>
 			<td><pre lang="json">

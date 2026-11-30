@@ -411,6 +411,10 @@
         "kubeletCgroupPath": {
           "type": "string",
           "description": "kubelet cgroup path ovnkube-node should use"
+        },
+        "podInformerSkipHostNetwork": {
+          "type": "boolean",
+          "description": "ovnkube-controller, and ovnkube-node in the same process, list and watch only pods with spec.hostNetwork=false, so status changes of host-network pods such as ovnkube-node itself no longer reach every node. NetworkPolicy podSelector peers and AdminPolicyBasedExternalRoute gateway pods then never match host-network pods. Cluster-manager still watches every pod. ovnkube refuses to start if healthz-bind-address is also set."
         }
       }
     },

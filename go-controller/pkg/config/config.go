@@ -542,6 +542,14 @@ type KubernetesConfig struct {
 
 	DNSServiceNamespace string `gcfg:"dns-service-namespace"`
 	DNSServiceName      string `gcfg:"dns-service-name"`
+
+	// PodInformerSkipHostNetwork makes the ovnkube-controller watch factory,
+	// which also serves ovnkube-node when both run in one process, list and
+	// watch only pods with spec.hostNetwork=false. Cluster-manager and a
+	// node-only ovnkube-node still watch every pod.
+	// NewOVNKubeControllerWatchFactory lists which features stop seeing
+	// host-network pods.
+	PodInformerSkipHostNetwork bool `gcfg:"pod-informer-skip-host-network"`
 }
 
 // MetricsConfig holds Prometheus metrics-related parameters.
@@ -1826,6 +1834,16 @@ var K8sFlags = []cli.Flag{
 		Usage:       "Specify a label selector for nodes that ovn-northd is running on",
 		Destination: &cliConfig.Kubernetes.NorthdNodeSelectorLabel,
 	},
+	&cli.BoolFlag{
+		Name: "pod-informer-skip-host-network",
+		Usage: "If set, ovnkube-controller, and ovnkube-node when it runs in the same process, list and watch " +
+			"only pods with spec.hostNetwork=false. NetworkPolicy podSelector peers and " +
+			"AdminPolicyBasedExternalRoute gateway pods then never match host-network pods. " +
+			"Cluster-manager and a node-only ovnkube-node still watch every pod. " +
+			"Cannot be combined with healthz-bind-address.",
+		Destination: &cliConfig.Kubernetes.PodInformerSkipHostNetwork,
+		Value:       Kubernetes.PodInformerSkipHostNetwork,
+	},
 }
 
 // MetricsFlags capture metrics-related options
@@ -2523,6 +2541,15 @@ func buildKubernetesConfig(exec kexec.Interface, cli, file *config, saPath strin
 	}
 	if Kubernetes.RawServiceCIDRs == "" {
 		return fmt.Errorf("kubernetes service-cidrs is required")
+	}
+
+	// The node proxy healthz server answers 503 while the ovnkube-node pod
+	// terminates, so load balancers drain the node first. It reads that pod
+	// from the pod informer, and ovnkube-node is host-network: with the
+	// filtered informer it would never see its own pod terminate.
+	if Kubernetes.PodInformerSkipHostNetwork && Kubernetes.HealthzBindAddress != "" {
+		return fmt.Errorf("pod-informer-skip-host-network cannot be used with healthz-bind-address: " +
+			"the node proxy health check reads the host-network ovnkube-node pod from the pod informer")
 	}
 
 	return nil

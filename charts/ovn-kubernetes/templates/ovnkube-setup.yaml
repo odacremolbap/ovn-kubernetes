@@ -36,6 +36,10 @@ metadata:
   namespace: {{ .Values.global.namespace }}
 data:
   ovnkube.conf: |
+{{- if .Values.global.podInformerSkipHostNetwork }}
+    [kubernetes]
+    pod-informer-skip-host-network = true
+{{- end }}
 {{- if .Values.global.enableNoOverlay }}
     [default]
     transport = no-overlay
